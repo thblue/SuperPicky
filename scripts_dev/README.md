@@ -41,6 +41,31 @@ and algorithm calibration/validation. Boundary vs `scripts/`: scripts_dev may to
 | `diag_missed_detection.py` | 漏检诊断：对单张 RAW 复现「主检 640 / 补救 1024 / 单张全分辨率」三条 YOLO 链路并输出原始分数（只读） |
 | `scan_no_bird_rescue.py` | 无鸟照片补救扫描报告：用当前守门逻辑重判目录内全部 has_bird=0 照片并列出可救回清单；不写 report.db，仅重新生成无鸟预览到应用自管缓存 |
 
+## 复核与视频巡检 / Review and video audits
+
+从项目根目录运行。以下命令只读查询数据库，示例路径请换成目标库。
+Run from the project root with your own library paths. Database queries are read-only.
+
+```bash
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --enhance
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --file IMG_001 --file IMG_002 --enhance
+python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --details
+python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" "麻雀"
+```
+
+- 探针默认输出 `*_review.jpg`，普通 RAW 预览沿用应用缓存。加 `--enhance` 在内存中全尺寸解码 RAW，
+  对主鸟特写放大、降噪、增强对比度并锐化，输出 `*_enh.jpg`（长边最多 1400 像素）。
+  复核图与报告默认保存到 `_backfill_sandbox/suspect_check/`，可用 `--out` 指定其他目录。
+  指定 `--file` 时只处理单库列出的文件名（不带扩展名），跳过自动筛查和报告。增强图仅供辅助复核。
+- 视频巡检递归查找根目录及下级目录的 `.superpicky/report.db`，按库汇总 `*_vcover` 行。
+  `--details` 显示有鸟封面的明细。可选中文名按包含匹配，筛选后自动显示明细。
+  未找到库或存在读取失败时返回 1，注意查看错误输出中的跳过记录。
+
+The probe uses cached RAW previews by default. Use `--enhance` for in-memory RAW development
+and enhanced crops, or repeat `--file` with extensionless names to bypass automatic screening
+and reports for one library. The video audit recursively summarizes cover rows. Add
+`--details` or a Chinese name substring to list bird covers. Missing or partial scans exit with 1.
+
 ## 本地目录（不入库）/ Local-only dirs (untracked)
 
 - `_backfill_sandbox/` — 回填演练用的历史库副本；**永远先在这里验证再碰真库**

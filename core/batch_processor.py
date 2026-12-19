@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 from dataclasses import dataclass, field
 
 from core.recursive_scanner import DEFAULT_SCAN_MAX_DEPTH, ScannedDirectory, count_photos, is_processed, scan_directories
-from core.recursive_scanner import media_keys, pending_media
+from core.recursive_scanner import check_incremental_sidecars, media_keys, pending_media
 
 
 @dataclass
@@ -116,6 +116,9 @@ class BatchProcessor:
                 # 分别跳过没有任务的阶段。 / Skip empty stages independently.
                 only_prefixes = None
                 if only_new:
+                    photos, covers = media_keys(dir_path)
+                    inputs = photos if no_videos else photos | covers
+                    check_incremental_sidecars(dir_path, inputs)
                     only_prefixes, videos = pending_media(dir_path, no_videos)
                     run_photos = bool(only_prefixes)
                 else:
@@ -147,6 +150,8 @@ class BatchProcessor:
                 if stats.get("failed"):
                     raise RuntimeError(f"照片处理失败 {stats['failed']} 项")
 
+                if only_new:
+                    check_incremental_sidecars(dir_path, inputs)
                 dir_time = time.time() - dir_start
                 
                 self.log(f"\n  ✅ 完成 ({dir_time:.1f}s): "

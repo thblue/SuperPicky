@@ -33,6 +33,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+import uuid
 from typing import Dict, List, Optional
 
 SCHEMA_VERSION = 1
@@ -365,10 +367,26 @@ def _atomic_write_json(path: str, payload: dict) -> None:
     Atomic JSON write via tmp + os.replace; UTF-8 without BOM.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    tmp_path = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp_path, "x", encoding="utf-8", newline="\n") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        # Windows 读句柄可短暂阻止替换。仅重试同一临时文件，不重放数据库操作。
+        # Windows readers can briefly block replacement. Retry the file swap only.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError as error:
+                if delay is None or getattr(error, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def export_directory_sidecars(report_db, directory: str,

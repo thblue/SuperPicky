@@ -246,6 +246,103 @@ class TestMultibirdEditor(unittest.TestCase):
         with ReportDB(self.d, read_only=True) as db:
             self.assertEqual(db.get_detections("F1")[1]["species_cn"], "反嘴鹬")
 
+    def test_commit_failure_restores_sidecar(self) -> None:
+        """导出后提交失败时恢复标注。 / Restore JSON on late transaction failure."""
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        from tools.report_db import ReportDB
+
+        original = ReportDB.atomic
+
+        @contextmanager
+        def fail_before_commit(db):
+            nested = db._grouped
+            with original(db):
+                yield
+                if not nested:
+                    raise OSError("commit failed")
+
+        with open(self.dlg._json_path, "r", encoding="utf-8") as source:
+            before = json.load(source)
+        self.dlg._set_species(self._det(1), None)
+        with patch.object(ReportDB, "atomic", fail_before_commit):
+            with self.assertRaisesRegex(OSError, "commit failed"):
+                self.dlg._sync_report_db([])
+        with open(self.dlg._json_path, "r", encoding="utf-8") as source:
+            self.assertEqual(before, json.load(source))
+        with ReportDB(self.d, read_only=True) as db:
+            self.assertEqual(db.get_detections("F1")[1]["species_cn"], "反嘴鹬")
+
+    def test_unknown_keeps_bird_and_other_boxes(self) -> None:
+        """未定种保留框、星级及同图其他鸟。 / Unlabel a bird without deleting it."""
+        from tools.report_db import ReportDB
+        from spb_sync_edits import _replay_one
+
+        self.dlg._on_bird_selected(0)
+        self.dlg._unknown_btn.click()
+        self.assertFalse(self.dlg._unknown_btn.isEnabled())
+        self.assertNotIn("泽鹬", self.dlg._info_bar.text())
+        self.assertIsNone(self._det(0)["species"])
+        with ReportDB(self.d, read_only=True) as db:
+            self.assertEqual(db.get_detections("F1")[0]["species_cn"], "泽鹬")
+        self.dlg._on_save()
+        with open(self.dlg._json_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.assertIsNone(data["detections"][0]["species"])
+        self.assertFalse(data["detections"][0].get("deleted"))
+        self.assertFalse(data.get("main_species"))
+        self.assertEqual(data["edits"][0]["old"]["cn"], "泽鹬")
+        self.assertIsNone(data["processing"]["species_main"]["cn"])
+        with ReportDB(self.d) as db:
+            rows = db.get_detections("F1")
+            self.assertEqual([r["species_cn"] for r in rows], [None, "反嘴鹬", "黑腹滨鹬"])
+            self.assertIsNone(rows[0]["species_confidence"])
+            self.assertIsNone(rows[0]["gbif_rarity_100"])
+            self.assertEqual(rows[0]["bbox_x"], 40)
+            self.assertFalse(rows[0]["deleted"])
+            self.assertTrue(rows[0]["edited"])
+            self.assertEqual(db.get_photo("F1")["rating"], 2)
+            self.assertEqual(db.get_photo("F1")["has_bird"], 1)
+            db.update_photo("F1", {"bird_species_cn": "误判"})
+            db.update_detection_selection("F1", [0])
+            _replay_one(db, "F1", data)
+            self.assertIsNone(db.get_photo("F1")["bird_species_cn"])
+            self.assertFalse(db.get_detections("F1")[0]["is_selected"])
+
+    def test_unknown_secondary_and_delete_noise(self) -> None:
+        """只删树枝框，未定种次鸟保留。 / Drop just the noise box and keep the unknown bird."""
+        from tools.report_db import ReportDB
+
+        self.dlg._on_bird_selected(1)
+        self.dlg._unknown_btn.click()
+        self.dlg._on_bird_selected(2)
+        self.dlg._delete_btn.click()
+        self.dlg._on_save()
+        with ReportDB(self.d, read_only=True) as db:
+            self.assertEqual(db.get_photo("F1")["bird_species_cn"], "泽鹬")
+            rows = db.get_detections("F1")
+            self.assertTrue(rows[0]["is_selected"])
+            self.assertIsNone(rows[1]["species_cn"])
+            self.assertFalse(rows[1]["deleted"])
+            self.assertTrue(rows[2]["deleted"])
+
+    def test_reject_stale_window(self) -> None:
+        """旧窗口不得覆盖新复核。 / An older window cannot overwrite a newer review."""
+        from ui.multibird_editor_dialog import MultibirdEditorDialog
+
+        other = MultibirdEditorDialog(self.photo, self.d, load_async=False)
+        try:
+            self.dlg._on_bird_selected(1)
+            self.dlg._on_unknown()
+            self.dlg._on_save()
+            with self.assertRaisesRegex(ValueError, "Reload"):
+                other._sync_report_db([])
+            with open(self.dlg._json_path, "r", encoding="utf-8") as handle:
+                self.assertIsNone(json.load(handle)["detections"][1]["species"])
+        finally:
+            other.deleteLater()
+
     def test_save_writes_json_and_syncs_db(self):
         """保存：JSON 原子写（edits/main_species/edited/deleted）+ DB 物种同步。"""
         # 改一个物种 + 删一个框 + 勾两个主鸟种

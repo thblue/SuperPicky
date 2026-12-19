@@ -256,56 +256,6 @@ def _trigger_rating_move(
     threading.Thread(target=_do, daemon=True).start()
 
 
-def _trigger_species_change(
-    dir_path: str,
-    photo: dict,
-    new_bird_cn: str,
-    new_bird_en: str,
-    report_db,
-    db_key,
-) -> None:
-    """
-    在后台线程中执行因改鸟种引发的 DB 更新与文件移动。
-    连拍组整组处理；普通照片仅移动当前文件。
-
-    Spawn a daemon thread to update species in DB and move files after a species change.
-    Burst groups are handled as a whole; single photos move individually.
-    """
-    from advanced_config import get_advanced_config
-    from core.rating_mover import change_bird_species
-
-    layout = get_advanced_config().folder_layout
-
-    def _do() -> None:
-        try:
-            change_bird_species(
-                dir_path, photo, new_bird_cn, new_bird_en, layout, report_db, db_key
-            )
-        except Exception as e:
-            from tools.utils import log_message
-            log_message(f"[rating_mover] species change failed: {e}")
-
-    import threading
-    threading.Thread(target=_do, daemon=True).start()
-
-
-# ============================================================
-#  纠错样本提交（Correction Submission）
-#  说明：本文件内 ResultsBrowserWindow / ResultsBrowserWidget 是两个并行的
-#  三栏浏览器实现（QMainWindow 版 + 可嵌入的 QWidget 版），改鸟种/提交纠错的
-#  业务逻辑完全一致。参照上面 _trigger_species_change 的既有写法——把共享
-#  逻辑放到模块级函数，两个类各自的方法只做薄封装——避免同一段逻辑在两个
-#  类里各写一份、后续各自漂移。
-#
-#  Note: this file has two parallel three-pane browser implementations
-#  (a QMainWindow version and an embeddable QWidget version) with identical
-#  species-edit / submit-corrections logic. Following the existing pattern
-#  of _trigger_species_change above, the shared logic lives in module-level
-#  functions; each class's method is a thin wrapper. This avoids duplicating
-#  the same block in both classes and letting them drift apart.
-# ============================================================
-
-
 def build_correction_payload(photo: dict, new_cn: str, new_en: str,
                               new_latin: str) -> dict:
     """
@@ -335,50 +285,6 @@ def build_correction_payload(photo: dict, new_cn: str, new_en: str,
         "corrected_latin": new_latin,
         "birdid_confidence": photo.get("birdid_confidence"),
     }
-
-
-def _record_species_correction(window, photo: dict, new_cn: str, new_en: str,
-                                new_latin: str) -> None:
-    """
-    改鸟种确认后记录纠错样本（供「提交本次纠错」使用）。
-
-    调用方必须在覆盖 photo["bird_species_cn"/"bird_species_en"] 之前调用本
-    函数，否则原预测已丢失（build_correction_payload 依赖 photo 现值）。
-    纠错记录失败不得阻断改鸟种主流程，因此内部吞掉异常仅打印警告。
-
-    Record a correction sample after a species edit is confirmed (used later
-    by "submit corrections"). Callers MUST invoke this BEFORE overwriting
-    photo["bird_species_cn"/"bird_species_en"], otherwise the original
-    prediction is already lost (build_correction_payload reads photo as-is).
-    A recording failure must never block the species-change flow, so
-    exceptions are swallowed here (with a printed warning).
-
-    参数 / Args:
-        window: 持有 _db / _correction_tracker 属性的窗口或部件实例
-                （ResultsBrowserWindow 或 ResultsBrowserWidget）。
-        photo: 当前照片字典（覆盖前，含原预测）。
-        new_cn / new_en / new_latin: 用户新选中文名/英文名/学名。
-    """
-    if not getattr(window, "_db", None):
-        return
-    try:
-        from core.correction_tracker import CorrectionTracker
-        from birdid.bird_database_manager import BirdDatabaseManager
-        if getattr(window, "_correction_tracker", None) is None:
-            window._correction_tracker = CorrectionTracker(
-                window._db, BirdDatabaseManager()
-            )
-        payload = build_correction_payload(photo, new_cn, new_en, new_latin)
-        window._correction_tracker.record_correction(
-            filename=payload["filename"],
-            wrong_cn=payload["wrong_cn"], wrong_en=payload["wrong_en"],
-            corrected_cn=payload["corrected_cn"],
-            corrected_en=payload["corrected_en"],
-            corrected_latin=payload["corrected_latin"],
-            birdid_confidence=payload["birdid_confidence"],
-        )
-    except Exception as e:
-        print(f"⚠️ [Correction] 记录纠错失败(不阻断改鸟种): {e}")
 
 
 def _open_submission_review(window) -> None:
@@ -583,20 +489,6 @@ def _build_context_menu(parent_widget, photo: dict, directory: str):
     finder_action.setEnabled(bool(filepath))
     finder_action.triggered.connect(_reveal)
     menu.addAction(finder_action)
-
-    # 修改鸟种 / 补录(取代原网格卡片上的常驻铅笔;对所有照片可用):
-    # 有鸟名=纠错,无鸟名=人工补录,复用浏览器既有编辑弹窗与目录移动逻辑。
-    # Edit/assign species (replaces the tile's always-on pencil; available
-    # for every photo). Reuses the browser's existing edit dialog.
-    species_action = QAction(_i18n.t('browser.ctx_edit_species'), parent_widget)
-
-    def _edit_species(_checked=False, _p=photo):
-        handler = getattr(parent_widget, "_on_species_edit_requested", None)
-        if callable(handler):
-            handler(_p)
-
-    species_action.triggered.connect(_edit_species)
-    menu.addAction(species_action)
 
     # 多鸟编辑（V5.0 multibird）：人工审阅/修正逐鸟识别结果，
     # 编辑写入 sidecar JSON（不动照片 EXIF）。多鸟照片为主要场景，
@@ -1028,7 +920,6 @@ class ResultsBrowserWindow(QMainWindow):
         self._fullscreen.next_requested.connect(self._fullscreen_next)
         self._fullscreen.delete_requested.connect(self._on_delete_photo)
         self._fullscreen.context_menu_requested.connect(self._on_fullscreen_context_menu)
-        self._fullscreen.species_edit_requested.connect(self._on_species_edit_requested)
         self._fullscreen.multibird_edit_requested.connect(self._on_multibird_edit_requested)
         self._fullscreen.crop_advice_requested.connect(self._on_crop_advice_requested)
         self._fullscreen.auto_retouch_requested.connect(
@@ -1047,7 +938,9 @@ class ResultsBrowserWindow(QMainWindow):
         self._detail_panel.prev_requested.connect(self._prev_photo)
         self._detail_panel.next_requested.connect(self._next_photo)
         self._detail_panel.rating_change_requested.connect(self._on_rating_changed)
-        self._detail_panel.species_edit_requested.connect(self._on_species_edit_requested)
+        self._detail_panel.multibird_edit_requested.connect(
+            self._on_multibird_edit_requested
+        )
         self._detail_panel.crop_advice_requested.connect(self._on_crop_advice_requested)
         outer_h.addWidget(self._detail_panel, 0)
 
@@ -1149,19 +1042,6 @@ class ResultsBrowserWindow(QMainWindow):
         self._size_slider.valueChanged.connect(self._on_size_changed)
         size_box.addWidget(self._size_slider)
         layout.addLayout(size_box)
-
-        # ExtremeSimple: 「提交本次纠错」按钮已从工具栏剥离（_on_submit_corrections/
-        # _open_submission_review/CorrectionTracker 等纠错提交代码本身保留不动；
-        # 鸟种手动编辑能力不受影响，record_correction_if_species_changed 仍会
-        # 静默记录本地纠错样本，只是没有入口能打包提交。未来要恢复只需把这段
-        # 按钮创建代码加回来）。
-        # ExtremeSimple: the "Submit corrections" button is stripped from the
-        # toolbar (_on_submit_corrections / _open_submission_review /
-        # CorrectionTracker etc. are untouched). Manual species editing is
-        # unaffected; record_correction_if_species_changed keeps silently
-        # logging local correction samples, there's just no entry point to
-        # package and submit them. Re-add this button-creation block to bring
-        # it back.
 
         return bar
 
@@ -1840,6 +1720,12 @@ class ResultsBrowserWindow(QMainWindow):
             # 慢）丢给后台线程，完成后再自动刷新一次
             self._refresh_after_edit()
             self._schedule_recall_rebuild([directory])
+            # 按子库和前缀回读，避免详情面板继续显示旧种名。
+            # Refresh by library and stem so the detail panel cannot show a stale label.
+            latest = next((row for row in self._all_photos
+                           if _photo_identity(row) == _photo_identity(photo)), None)
+            if latest is not None:
+                photo.update(self._resolve_photo_paths(latest))
             self._detail_panel.show_photo(photo)
             if self._stack.currentIndex() == 1:
                 self._fullscreen.update_rating_display(photo)
@@ -1952,7 +1838,7 @@ class ResultsBrowserWindow(QMainWindow):
                 rename_species_in_sidecar(
                     d, f, new_cn=new_cn, new_en=new_en, new_sci=new_sci,
                     old_cn=old_name, old_en=old_name)
-        except Exception as e:  # noqa: BLE001（JSON 失败不阻断 DB 结果）
+        except Exception as e:  # noqa: BLE001  # （JSON 失败不阻断 DB 结果）
             print(f"⚠️ sidecar 批量改名失败 / sidecar rename failed: {e}")
 
         # 3) 视图立即刷新；召回重算 + 全量导出交后台线程
@@ -2023,7 +1909,7 @@ class ResultsBrowserWindow(QMainWindow):
             for d, f in affected:
                 mark_species_deleted_in_sidecar(
                     d, f, species_cn=name, species_en=name)
-        except Exception as e:  # noqa: BLE001（JSON 失败不阻断 DB 结果）
+        except Exception as e:  # noqa: BLE001  # （JSON 失败不阻断 DB 结果）
             print(f"⚠️ sidecar 批量标记失败 / sidecar mark failed: {e}")
 
         # 3) 视图立即刷新；召回重算 + 全量导出交后台线程
@@ -2101,7 +1987,7 @@ class ResultsBrowserWindow(QMainWindow):
                 mark_species_deleted_in_sidecar(
                     d, f, species_cn=cn or None, species_en=en or None,
                     scientific_name=sci)
-        except Exception as e:  # noqa: BLE001（JSON 失败不阻断 DB 结果）
+        except Exception as e:  # noqa: BLE001  # （JSON 失败不阻断 DB 结果）
             print(f"⚠️ sidecar 批量标记失败 / sidecar mark failed: {e}")
 
         # 3) 视图立即刷新（批量软删已即时修正 photos.notable），
@@ -2152,7 +2038,7 @@ class ResultsBrowserWindow(QMainWindow):
                 ran_recall = any(pending.values())
                 try:
                     self._rebuild_recall_state(pending)
-                except Exception as e:  # noqa: BLE001（后台失败不打断 UI）
+                except Exception as e:  # noqa: BLE001  # （后台失败不打断 UI）
                     print(f"⚠️ 后台召回重算失败 / background recall "
                           f"rebuild failed: {e}")
                 if ran_recall:
@@ -2196,78 +2082,9 @@ class ResultsBrowserWindow(QMainWindow):
                                               log=lambda *_: None)
                 finally:
                     db.close()
-            except Exception as e:  # noqa: BLE001（单目录失败不阻断其余）
+            except Exception as e:  # noqa: BLE001  # （单目录失败不阻断其余）
                 print(f"⚠️ 召回重算失败 / recall rebuild failed "
                       f"[{directory}]: {e}")
-
-    def _on_species_edit_requested(self, photo: dict):
-        """
-        用户点击铅笔图标 → 弹出鸟种搜索对话框，确认后后台更新 DB + 移动文件。
-        User clicks pencil icon → open bird species search dialog; on confirm, update DB and move files in background.
-        """
-        from ui.bird_species_edit_dialog import BirdSpeciesEditDialog
-        from PySide6.QtWidgets import QDialog
-
-        dialog = BirdSpeciesEditDialog(parent=self)
-        if dialog.exec() != QDialog.Accepted:
-            return
-
-        new_cn = dialog.selected_cn
-        new_en = dialog.selected_en
-        if not new_cn and not new_en:
-            return
-
-        db_key = _photo_db_key(photo)
-        base_dir = photo.get("_base_dir") or self._directory
-
-        # 纠错记录：必须在覆盖 bird_species 字段之前抓原预测。
-        # Record correction BEFORE overwriting species fields (original prediction).
-        self._record_correction(photo, new_cn, new_en, dialog.selected_latin)
-
-        # 1. 同步更新 photo 副本 + 缓存列表
-        # Update both the local photo copy and the cached list so show_photo displays the new name.
-        photo["bird_species_cn"] = new_cn
-        photo["bird_species_en"] = new_en
-        for p in self._filtered_photos:
-            if _photo_identity(p) == _photo_identity(photo):
-                p["bird_species_cn"] = new_cn
-                p["bird_species_en"] = new_en
-                break
-
-        # 2. 同步写入 DB 鸟种字段（使下拉刷新立即生效；文件移动仍在后台执行）
-        # Write species fields to DB synchronously so the dropdown refresh sees new data immediately.
-        if self._db:
-            self._db.update_photo(db_key, {
-                "bird_species_cn": new_cn or None,
-                "bird_species_en": new_en or None,
-            })
-
-        # 3. 刷新详情面板
-        self._detail_panel.show_photo(photo)
-
-        # 4. 刷新左侧鸟种下拉
-        use_en = self.i18n.current_lang.startswith("en")
-        current_filters = self._filter_panel.get_filters()
-        new_species = self._db.get_distinct_species(
-            use_en=use_en, ratings=current_filters.get("ratings")
-        )
-        self._filter_panel.update_species_list(new_species)
-
-        # 5. 后台执行文件移动（同时更新连拍组其他成员的 DB 鸟种字段及 current_path）
-        # Background: move files and update burst group members' DB records.
-        _trigger_species_change(base_dir, photo, new_cn, new_en, self._db, db_key)
-
-    def _record_correction(self, photo: dict, new_cn: str, new_en: str,
-                            new_latin: str) -> None:
-        """
-        薄封装：调用模块级共享实现 _record_species_correction，
-        ResultsBrowserWindow / ResultsBrowserWidget 两处改鸟种入口共用同一份逻辑，避免发散。
-
-        Thin wrapper delegating to the module-level shared implementation
-        _record_species_correction, so both species-edit call sites
-        (ResultsBrowserWindow / ResultsBrowserWidget) share one logic path.
-        """
-        _record_species_correction(self, photo, new_cn, new_en, new_latin)
 
     def _on_submit_corrections(self):
         """

@@ -332,3 +332,96 @@ def test_report_counts(
         text = report.read()
     assert "命中 3 条，少见种 2，低置信 1，未定种 1" in text
     assert "未定_vcover 无框" in text and text.count("小鸟 #1") == 1
+
+
+def test_multi_does_not_guess_unidentified_box(tmp_path: Path) -> None:
+    """同照的另一只鸟不能替未定种框定名。 / Keep the unnamed bird separate."""
+    with ReportDB(str(tmp_path)) as db:
+        db.insert_photo(
+            dict(
+                filename="混群", has_bird=1, bird_species_cn="甲", birdid_confidence=99
+            )
+        )
+        db.insert_detections_batch(
+            [
+                dict(filename="混群", bird_index=0, is_selected=1),
+                dict(
+                    filename="混群",
+                    bird_index=1,
+                    species_cn="甲",
+                    species_confidence=99,
+                ),
+                dict(filename="混群", bird_index=2, deleted=1),
+            ]
+        )
+        rows = probe.find_suspects(str(tmp_path), 2, None, rules={"multi", "unknown"})
+        hits = {r["bird_index"]: r for r in rows}
+        assert set(hits) == {0, 1}
+        assert hits[0]["_rules"] == ["multi", "unknown"]
+        assert (
+            hits[0]["birdid_confidence"] is None and hits[0]["bird_species_cn"] is None
+        )
+        assert hits[1]["_rules"] == ["multi"]
+        db.soft_delete_detections("混群", [1])
+        db.update_detection_species("混群", 0, None, None, clear_prediction=True)
+        assert not probe.find_suspects(str(tmp_path), 2, None, rules={"multi"})
+        assert len(probe.find_suspects(str(tmp_path), 2, None, rules={"unknown"})) == 1
+
+
+def test_neighbor_sheet_keeps_numbered_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一照片多框共享拼图，前后各两张保留缺号。 / Share a five-frame sheet with gaps."""
+    lib = tmp_path / "样本"
+    lib.mkdir()
+    out = tmp_path / "输出"
+    with ReportDB(str(lib)) as db:
+        for n, level in [(1, 35), (2, 75), (3, 125), (5, 215), (6, 245)]:
+            stem = f"连拍_{n:04d}"
+            path = lib / (stem + ".png")
+            cv2.imencode(".png", np.full((120, 160, 3), level, np.uint8))[1].tofile(
+                path
+            )
+            db.insert_photo(
+                dict(
+                    filename=stem,
+                    current_path=path.name,
+                    has_bird=int(n == 3),
+                    rating=2,
+                )
+            )
+        db.insert_detections_batch(
+            [
+                dict(
+                    filename="连拍_0003",
+                    bird_index=i,
+                    bbox_x=15 + i * 60,
+                    bbox_y=30,
+                    bbox_w=25,
+                    bbox_h=20,
+                )
+                for i in (0, 1)
+            ]
+        )
+    before = {p: p.read_bytes() for p in lib.rglob("*") if p.is_file()}
+    args = ["probe", str(lib), "--rules", "multi", "--neighbors", "--out", str(out)]
+    monkeypatch.setattr(sys, "argv", args)
+    assert probe.main() == 0
+    sheets = list(out.rglob("neighbors/*.jpg"))
+    assert len(sheets) == 1
+    frame = cv2.imdecode(np.fromfile(sheets[0], np.uint8), 1)
+    assert frame.shape[1] == 2400
+    assert [int(frame[175, i * 480 + 240, 0]) for i in range(5)] == [
+        35,
+        75,
+        125,
+        25,
+        215,
+    ]
+    with open(next(out.rglob("report.md")), "r", encoding="utf-8") as f:
+        report = f.read()
+    assert report.count(str(sheets[0])) == 2 and "缺 +1" in report
+    assert all(p.read_bytes() == v for p, v in before.items())
+    monkeypatch.setattr(sys, "argv", [*args, "--no-crops"])
+    with pytest.raises(SystemExit, match="2"):
+        probe.main()

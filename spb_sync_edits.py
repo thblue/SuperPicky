@@ -52,13 +52,19 @@ def _replay_one(report_db, prefix: str, data: dict) -> dict:
                if isinstance(m, dict) and m.get("bird_index") is not None]
     if indexes:
         report_db.update_detection_selection(prefix, indexes)
-        first = main_species[0]
+        first = next(m for m in main_species if isinstance(m, dict) and m.get("bird_index") is not None)
         if first.get("cn") or first.get("en"):
-            report_db.update_photo(prefix, {
-                "bird_species_cn": first.get("cn") or None,
-                "bird_species_en": first.get("en") or None,
-            })
+            report_db.set_reviewed_main(prefix, first)
         stats["main"] = True
+    elif not main_species:
+        # 重导出会省略空列表；只有明确清空的编辑记录才回放清空操作。
+        # Empty lists may be omitted on export. Require an explicit clear in the edit log.
+        last = next((e for e in reversed(data.get("edits") or [])
+                     if isinstance(e, dict) and e.get("action") == "main_species_set"), None)
+        if last and last.get("new") == []:
+            report_db.update_detection_selection(prefix, [])
+            report_db.set_reviewed_main(prefix, None)
+            stats["main"] = True
 
     # 2) 逐框：软删除 + 人工改种
     deleted_idx, renamed = [], 0
@@ -72,7 +78,8 @@ def _replay_one(report_db, prefix: str, data: dict) -> dict:
             report_db.update_detection_species(
                 prefix, det["index"],
                 species.get("cn"), species.get("en"),
-                species.get("scientific") or None)
+                species.get("scientific") or None,
+                clear_prediction=species.get("confidence") is None)
             renamed += 1
     if deleted_idx:
         report_db.soft_delete_detections(prefix, deleted_idx)
@@ -122,7 +129,8 @@ def sync_manual_edits(report_db, directory: str,
             continue
         if not (data.get("edits") or data.get("main_species")):
             continue
-        stats = _replay_one(report_db, prefix, data)
+        with report_db.atomic():
+            stats = _replay_one(report_db, prefix, data)
         totals["photos"] += 1
         totals["main"] += 1 if stats["main"] else 0
         totals["deleted"] += stats["deleted"]

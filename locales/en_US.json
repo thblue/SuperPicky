@@ -1321,7 +1321,6 @@
     "ctx_open_with": "Open with {app_name}",
     "ctx_add_external_app": "Add external app in Settings…",
     "ctx_copy_path": "Copy File Path",
-    "ctx_edit_species": "Edit Species…",
     "ctx_multibird_edit": "Multi-bird Edit…",
     "copy_exif": "Copy EXIF Info",
     "copy_exif_done": "Copied ✓",
@@ -1474,7 +1473,6 @@
     "tb_focus": "Focus",
     "tb_lock": "Lock",
     "tb_closeup": "Close-up",
-    "tb_species": "Species",
     "tb_auto": "Auto-edit"
   },
   "bird_species_edit": {

@@ -1212,9 +1212,14 @@ class ReportDB:
         species_en: Optional[str],
         scientific_name: Optional[str] = None,
         class_id: Optional[int] = None,
+        *,
+        clear_prediction: bool = False,
     ) -> bool:
         """
-        人工修改某一只鸟的物种（二期编辑功能入口，本期预留）。
+        人工修改一只鸟的物种，三名均为空时保留框并退回未定种。
+        clear_prediction 清除原模型分数与物种属性，避免嫁接到人工结果。
+        Clear previous inference attributes for a reviewed or unidentified bird
+        when clear_prediction is set. Preserve its geometry and detection score.
 
         参数:
         filename (str): 照片前缀
@@ -1227,17 +1232,47 @@ class ReportDB:
 
         Manually overwrite the species of one detected bird.
         """
+        reset = (
+            "species_confidence = NULL, gbif_rarity_100 = NULL, "
+            "china_protection_level = NULL, notable = 0, notable_reason = NULL, "
+            if clear_prediction else ""
+        )
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE bird_detections SET species_cn = ?, species_en = ?, "
-                "scientific_name = ?, class_id = ?, edited = 1, updated_at = ? "
+                f"{reset}scientific_name = ?, class_id = ?, edited = 1, updated_at = ? "
                 "WHERE filename = ? AND bird_index = ?",
                 (species_cn, species_en, scientific_name, class_id,
                  _now_iso(), filename, bird_index)
             )
             updated = cursor.rowcount > 0
+            if updated and clear_prediction:
+                self._refresh_review_notable(filename)
             self._safe_commit()
             return updated
+
+    def set_reviewed_main(self, filename: str, main: Optional[dict]) -> None:
+        """
+        同步人工主种；清空或替换主种时移除旧种的预测属性，保留照片和星级。
+        Apply the reviewed main label, or clear it for None. Discard obsolete
+        species attributes without changing the photo's bird flag or rating.
+        """
+        cn = (main or {}).get("cn") or None
+        en = (main or {}).get("en") or None
+        with self._lock:
+            photo = self.get_photo(filename)
+            if not photo:
+                raise ValueError(f"未找到照片 / Missing photo: {filename}")
+            if main and (cn, en) == (
+                photo.get("bird_species_cn") or None, photo.get("bird_species_en") or None
+            ):
+                return
+            self.update_photo(filename, {
+                "bird_species_cn": cn, "bird_species_en": en,
+                "birdid_confidence": None, "rarity_index": None,
+                "iucn_category": None, "gbif_rarity_100": None,
+                "china_protection_level": None, "aesthetic_index": None,
+            })
 
     def update_detection_selection(self, filename: str,
                                    bird_indexes: List[int]) -> int:
@@ -1307,21 +1342,21 @@ class ReportDB:
                 (_now_iso(), filename, *bird_indexes))
             updated = cursor.rowcount
             if updated:
-                # 照片级召回标记同步修正：本照片的待确认种被删光时
-                # 立即归位（不依赖后台召回重算，编辑器保存后视图
-                # 即刻正确）
-                # Fix photo-level notable right away so the editor
-                # save path shows correct state without waiting for
-                # the background recall rebuild.
-                self._conn.execute(
-                    "UPDATE photos SET notable = "
-                    "CASE WHEN EXISTS (SELECT 1 FROM bird_detections d "
-                    "WHERE d.filename = photos.filename "
-                    "AND d.notable = 1 AND COALESCE(d.deleted,0) = 0) "
-                    "THEN 1 ELSE 0 END, updated_at = ? "
-                    "WHERE filename = ? AND notable = 1",
-                    (_now_iso(), filename))
+                self._refresh_review_notable(filename)
             return updated
+
+    def _refresh_review_notable(self, filename: str) -> None:
+        """人工复核清除最后一条召回时同步照片标记，调用方持锁。
+        Clear a stale photo flag after its last notable box is reviewed. Caller holds the lock.
+        """
+        self._conn.execute(
+            "UPDATE photos SET notable = "
+            "CASE WHEN EXISTS (SELECT 1 FROM bird_detections d "
+            "WHERE d.filename = photos.filename "
+            "AND d.notable = 1 AND COALESCE(d.deleted,0) = 0) "
+            "THEN 1 ELSE 0 END, updated_at = ? "
+            "WHERE filename = ? AND notable = 1",
+            (_now_iso(), filename))
 
     def soft_delete_species_detections(
         self, species_cn: Optional[str] = None,
@@ -1673,16 +1708,14 @@ class ReportDB:
         """
         if not stamps:
             return 0
-        with self._lock:
-            with self._conn:
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS export_stamps ("
-                    "filename TEXT PRIMARY KEY, stamp TEXT)")
-                self._conn.executemany(
-                    "INSERT OR REPLACE INTO export_stamps "
-                    "(filename, stamp) VALUES (?, ?)",
-                    list(stamps.items()))
-            self._safe_commit()
+        with self.atomic():
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS export_stamps ("
+                "filename TEXT PRIMARY KEY, stamp TEXT)")
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO export_stamps "
+                "(filename, stamp) VALUES (?, ?)",
+                list(stamps.items()))
         return len(stamps)
 
     def get_main_species_map(self) -> dict:

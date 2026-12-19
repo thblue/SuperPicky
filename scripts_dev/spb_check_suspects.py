@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -162,7 +163,7 @@ def collect_rows(photo_dir: str) -> list[dict]:
             "SELECT p.filename, p.rating, p.gps_latitude, p.gps_longitude, "
             "p.bird_species_cn, p.bird_species_en, p.birdid_confidence, "
             "d.bird_index, d.is_selected, d.species_cn, d.species_en, d.species_confidence, "
-            "COUNT(CASE WHEN d.is_selected=1 THEN 1 END) OVER (PARTITION BY p.filename) AS main_count "
+            "d.edited, COUNT(d.bird_index) OVER (PARTITION BY p.filename) AS live_count "
             "FROM photos p LEFT JOIN bird_detections d ON d.filename=p.filename "
             "AND COALESCE(d.deleted,0)=0 WHERE p.has_bird=1 "
             "ORDER BY p.filename,d.is_selected,d.bird_index"
@@ -171,12 +172,13 @@ def collect_rows(photo_dir: str) -> list[dict]:
         for record in rows:
             row = dict(record)
             if row["bird_index"] is not None:
-                # 只有唯一主框可借用历史照片标签。 / Only a unique main may inherit a legacy label.
+                # 仅单框旧数据可借照片标签。 / Never infer a label for one bird from another.
                 if (
                     row["species_cn"]
                     or row["species_en"]
                     or not row["is_selected"]
-                    or row["main_count"] != 1
+                    or row["live_count"] != 1
+                    or row["edited"]
                 ):
                     row["bird_species_cn"] = row["species_cn"]
                     row["bird_species_en"] = row["species_en"]
@@ -259,6 +261,8 @@ def find_suspects(
     by_species: dict[str, list[dict]] = {}
     for row in rows:
         hits = row.setdefault("_rules", [])
+        if "multi" in wanted and row["live_count"] > 1:
+            hits.append("multi")
         name = row["bird_species_cn"] or row["bird_species_en"]
         if not name:
             hits.append("unknown")
@@ -420,6 +424,76 @@ def _review_views(
     return paths
 
 
+def _neighbor_sheet(
+    conn: sqlite3.Connection, root: Path, stem: str, current: np.ndarray, out: Path
+) -> str:
+    """
+    拼接同库同前缀编号前后各两张，缺号留空，不推断是否同一只鸟。
+    返回拼图路径和缺失提示。无数字尾号时只提示，写入失败抛出 OSError。
+
+    Build a five-frame sheet by exact camera sequence numbers in one library.
+    Leave gaps visible and report missing frames. Return a note for unnumbered
+    files and propagate write errors. Nearby numbers do not imply identity.
+    """
+    import cv2
+    import numpy as np
+
+    match = re.fullmatch(r"(.*?)([0-9]+)", stem)
+    if not match or len(match[2]) > 18:
+        return "无连续编号，需手动核对相邻帧"
+    prefix, digits = match.groups()
+    number = int(digits)
+    width, height = 480, 360
+    sheet = np.full((height + 36, width * 5, 3), 25, dtype=np.uint8)
+    missing = []
+    for col, offset in enumerate(range(-2, 3)):
+        x = col * width
+        frame = current if offset == 0 else None
+        if offset and number + offset >= 0:
+            name = prefix + str(number + offset).zfill(len(digits))
+            record = conn.execute(
+                "SELECT current_path, original_path FROM photos WHERE filename=?",
+                (name,),
+            ).fetchone()
+            for rel in record or ():
+                if not rel:
+                    continue
+                path = (root / rel).resolve()
+                if not path.is_relative_to(root) or not path.is_file():
+                    continue
+                frame = _load_bgr(str(path))
+                if frame is not None:
+                    break
+        label = f"{offset:+d}" if offset else "0"
+        if frame is None:
+            missing.append(label)
+            label += "  missing"
+        else:
+            h, w = frame.shape[:2]
+            scale = min((width - 4) / w, height / h)
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            left, top = x + (width - nw) // 2, (height - nh) // 2
+            sheet[top : top + nh, left : left + nw] = cv2.resize(
+                frame, (nw, nh), interpolation=cv2.INTER_AREA
+            )
+        color = (50, 220, 255) if not offset else (206, 206, 206)
+        cv2.putText(
+            sheet,
+            label,
+            (x + 14, height + 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.72,
+            color,
+            2,
+        )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ok, encoded = cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 94])
+    if not ok:
+        raise OSError(f"相邻帧编码失败 {out}")
+    encoded.tofile(out)
+    return str(out) + (" （缺 " + ", ".join(missing) + "）" if missing else "")
+
+
 def generate_crops(
     suspects: list[dict],
     photo_dir: str,
@@ -427,6 +501,7 @@ def generate_crops(
     python_exe: str,
     *,
     enhance: bool = False,
+    neighbors: bool = False,
 ) -> list[str]:
     """
     按文件和鸟序号出图，指定框失效时禁止回退到别的鸟。旧调用未指定序号时优先主框。
@@ -439,6 +514,8 @@ def generate_crops(
     import cv2
 
     crops = []
+    sheets: dict[str, str] = {}
+    root = Path(photo_dir).resolve()
     previous = img = None
     with open_readonly(Path(photo_dir) / ".superpicky" / "report.db") as conn:
         for row in suspects:
@@ -472,6 +549,19 @@ def generate_crops(
                 if img is None:
                     print(f"解码失败 {src}", file=sys.stderr)
                     continue
+                if neighbors:
+                    if prefix not in sheets:
+                        try:
+                            sheets[prefix] = _neighbor_sheet(
+                                conn,
+                                root,
+                                prefix,
+                                img,
+                                Path(out_dir) / "neighbors" / f"{prefix}.jpg",
+                            )
+                        except (OSError, ValueError, cv2.error) as error:
+                            sheets[prefix] = f"相邻帧读取失败，待核对 {error}"
+                    row["_neighbors"] = sheets[prefix]
                 folder = Path(out_dir)
                 if index is not None:
                     folder /= f"bird_{int(index)}"
@@ -523,18 +613,23 @@ def main() -> int:
     parser.add_argument(
         "--rules",
         default="geo,rare",
-        help="只输出/裁剪指定规则命中（geo,rare 为默认，可加 unknown 未定种、low 低于60%%）",
+        help="只输出/裁剪指定规则命中（geo,rare 为默认，可加 unknown 未定种、low 低于60%%、multi 全部多框照片）",
     )
     parser.add_argument(
         "--out",
         default=None,
         help="复核图输出根目录（默认 scripts_dev/_backfill_sandbox/suspect_check）",
     )
+    parser.add_argument(
+        "--neighbors", action="store_true", help="拼接同库同前缀编号前后各两帧供目检"
+    )
     parser.add_argument("--bird-index", type=int, help="与 --file 一起指定鸟序号")
     args = parser.parse_args()
     want = {x.strip() for x in args.rules.split(",") if x.strip()}
-    if not want or want - {"geo", "rare", "unknown", "low"}:
-        parser.error("--rules 支持 geo,rare,unknown,low")
+    if args.neighbors and args.no_crops:
+        parser.error("--neighbors 需要出图，不能配合 --no-crops")
+    if not want or want - {"geo", "rare", "unknown", "low", "multi"}:
+        parser.error("--rules 支持 geo,rare,unknown,low,multi")
     if args.bird_index is not None and (not args.files or args.bird_index < 0):
         parser.error("--bird-index 需要 --file 且序号不能为负数")
 
@@ -557,10 +652,13 @@ def main() -> int:
             os.path.join(out_root, stamp, library.name),
             sys.executable,
             enhance=args.enhance,
+            neighbors=args.neighbors,
         )
         for target in targets:
             for path in target["_views"]:
                 print(path)
+            if target.get("_neighbors"):
+                print(target["_neighbors"])
             if len(target["_views"]) > 1:
                 print("坐标系待核对，请对照全帧与两张候选图")
         print(f"生成 {len(paths)}/{len(names)} 张复核图")
@@ -580,7 +678,13 @@ def main() -> int:
 
     country = args.no_gps_country.strip().upper()
     no_gps_country = None if country in ("", "NONE") else country
-    labels = {"geo": "分布存疑", "rare": "少见种", "low": "低置信", "unknown": "未定种"}
+    labels = {
+        "geo": "分布存疑",
+        "rare": "少见种",
+        "low": "低置信",
+        "unknown": "未定种",
+        "multi": "多框目检",
+    }
     totals = {key: 0 for key in labels if key in want}
 
     def summary(counts: dict[str, int]) -> str:
@@ -622,7 +726,14 @@ def main() -> int:
         output_names.add(folder.casefold())
         crops_dir = os.path.join(out_root, stamp, folder)
         if not args.no_crops:
-            generate_crops(hits, lib, crops_dir, python_exe, enhance=args.enhance)
+            generate_crops(
+                hits,
+                lib,
+                crops_dir,
+                python_exe,
+                enhance=args.enhance,
+                neighbors=args.neighbors,
+            )
         for r in hits:
             rules = "+".join(r.get("_rules") or [])
             pres = r.get("_geo") or {}
@@ -640,6 +751,8 @@ def main() -> int:
                 crop = " | ".join(views) or "（无有效定位图，待核对）"
                 if len(views) > 1:
                     crop = "坐标系待核对 | " + crop
+                if r.get("_neighbors"):
+                    crop += " | 相邻帧 " + r["_neighbors"]
             index = f"#{r['bird_index']}" if r["bird_index"] is not None else "无框"
             confidence = r.get("birdid_confidence")
             score = f"{confidence:.0f}%" if confidence is not None else "未知"

@@ -62,7 +62,14 @@ SuperPicky 的 `spb_rename_species.py`。任何重构不得引入第二个写入
   - 子命令 `photo <root> <filename> [--to-cn|--to-en|--to-sci | --wipe] [--apply] [--json]`
   - 子命令 `species <root> [--old-cn|--old-en|--old-sci] [--to-cn|--to-en|--to-sci | --wipe] [--apply] [--json]`
 - 行为红线：默认 dry-run（`--apply` 才落盘）；照片文件永不移动/删除；软删可恢复；
-  写 report.db + 同步 sidecar + 触发召回重算
+  原 photo/species 命令写 report.db + 同步 sidecar + 触发召回重算。
+- BirdIndex 网页只使用新增的 `review <root> [--apply] [--json]`，不向旧整图/整库操作降级。
+  UTF-8 stdin JSON 包含 action（rename / unknown / delete）、改种时的 to（cn/en/scientific）
+  和非空 targets 数组。每项为 filename（sidecar 去掉最后的 .json）、bird_index（整数）
+  和 version（UTF-8 文本统一 LF 后的 SHA-256）。按库校验全部版本、DB 导出戳和框身份后写入。
+  只改指定框和相关主鸟，保留星级和照片，未定种保框，误检只软删。禁止隐式整库重算。
+  成功返回 status=ok、photos、boxes、dry_run 和 stamps（执行后逐照片导出戳，用于索引回读）；库间没有分布式事务。先升级 SuperPicky，再升级 BirdIndex。
+- 手机批处理经 superpicky_cli.py batch 委托，和站内逐框复核分离。
 
 ## 5. `spb_pixel_art.py` CLI（BirdIndex 像素精灵的生成后端）
 

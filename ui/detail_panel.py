@@ -296,9 +296,8 @@ class DetailPanel(QWidget):
     prev_requested = Signal()
     next_requested = Signal()
     rating_change_requested = Signal(object, int)
-    # 用户点击铅笔图标请求修改鸟种，携带当前 photo dict
-    # Emitted when user clicks the pencil icon to edit bird species; carries current photo dict.
-    species_edit_requested = Signal(object)
+    # 所有照片通过逐框编辑器复核。 / Review all photos through the per-bird editor.
+    multibird_edit_requested = Signal(object)
     # 用户点击"裁剪建议"按钮，携带当前 photo dict，由上层处理弹窗
     # Emitted when user clicks "Crop Advice"; carries current photo dict; parent handles dialog.
     crop_advice_requested = Signal(object)
@@ -520,30 +519,26 @@ class DetailPanel(QWidget):
         # The filename stays in the big-image top strip only; the species row
         # returns to the panel (above GBIF rarity) per user feedback, keeping
         # the existing click-to-copy behavior of _val_species.
-        # issue #106: 鸟名右侧加铅笔按钮 → 发射 species_edit_requested,
-        # 由浏览器窗口打开鸟种编辑弹窗(改名/补录 + 移动目录)。
-        # issue #106: a pencil button next to the species emits
-        # species_edit_requested; the browser opens the edit dialog.
-        self._species_edit_btn = QToolButton()
-        self._species_edit_btn.setIcon(
-            load_tinted_icon("square-pen.svg", COLORS['text_muted'], size=13))
-        self._species_edit_btn.setIconSize(QSize(13, 13))
-        self._species_edit_btn.setFixedSize(18, 18)
-        self._species_edit_btn.setCursor(Qt.PointingHandCursor)
-        self._species_edit_btn.setFocusPolicy(Qt.NoFocus)
-        self._species_edit_btn.setToolTip(self.i18n.t("fullscreen.tb_species"))
-        self._species_edit_btn.setStyleSheet(f"""
+        self._multibird_edit_btn = QToolButton()
+        self._multibird_edit_btn.setIcon(
+            load_tinted_icon("square-stack.svg", COLORS['text_muted'], size=13))
+        self._multibird_edit_btn.setIconSize(QSize(13, 13))
+        self._multibird_edit_btn.setFixedSize(18, 18)
+        self._multibird_edit_btn.setCursor(Qt.PointingHandCursor)
+        self._multibird_edit_btn.setFocusPolicy(Qt.NoFocus)
+        self._multibird_edit_btn.setToolTip(self.i18n.t("browser.ctx_multibird_edit"))
+        self._multibird_edit_btn.setStyleSheet(f"""
             QToolButton {{ border: none; background: transparent; }}
             QToolButton:hover {{ background: {COLORS['accent_dim']}; border-radius: 4px; }}
         """)
-        self._species_edit_btn.clicked.connect(self._on_species_edit_clicked)
+        self._multibird_edit_btn.clicked.connect(self._on_multibird_edit_clicked)
 
         species_row = QWidget()
         species_row_lay = QHBoxLayout(species_row)
         species_row_lay.setContentsMargins(0, 0, 0, 0)
         species_row_lay.setSpacing(4)
         species_row_lay.addWidget(self._val_species)
-        species_row_lay.addWidget(self._species_edit_btn)
+        species_row_lay.addWidget(self._multibird_edit_btn)
         species_row_lay.addStretch(1)
 
         rows = [
@@ -840,16 +835,10 @@ class DetailPanel(QWidget):
         self._val_species.setToolTip(self.i18n.t("browser.species_copied"))
         QTimer.singleShot(1500, self._restore_species_text)
 
-    def _on_species_edit_clicked(self):
-        """
-        点击鸟名旁铅笔 → 发射 species_edit_requested(issue #106)。
-        浏览器窗口接线到既有 _on_species_edit_requested 打开编辑弹窗。
-
-        Pencil next to the species emits species_edit_requested (issue
-        #106); the browser window opens the existing edit dialog.
-        """
+    def _on_multibird_edit_clicked(self) -> None:
+        """发送当前照片副本供逐框编辑。 / Request per-bird review of this photo."""
         if self._current_photo:
-            self.species_edit_requested.emit(dict(self._current_photo))
+            self.multibird_edit_requested.emit(dict(self._current_photo))
 
     def _restore_species_text(self):
         """1.5s 后把鸟种行文本恢复（仅当用户没切换照片）。"""

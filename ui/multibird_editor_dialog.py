@@ -558,6 +558,9 @@ class MultibirdEditorDialog(QDialog):
                     self._data = json.load(f)
             except (OSError, ValueError):
                 self._data = None
+        # 保留打开时的人工记录，保存前检测其他窗口的修改。
+        # Keep the opening state to detect edits made by another window.
+        self._opened_data = copy.deepcopy(self._data)
         # 原图解码改为延迟：异步模式下后台加载（RAW 解码数秒），
         # 同步模式（测试）在 _build_ui 后立即加载
         self._img_bgr = None
@@ -718,7 +721,7 @@ class MultibirdEditorDialog(QDialog):
 
         # -- 使用提示（首行，帮助理解交互）--
         usage = QLabel("① 点击左侧图中的框选中一只鸟\n"
-                       "② 右侧放大查看，可调亮度、改正鸟种或删框\n"
+                       "② 认不出种选「未定种」，确认非鸟或重复才删框\n"
                        "③ 底部勾选主鸟种后保存")
         usage.setWordWrap(True)
         usage.setStyleSheet(
@@ -825,10 +828,18 @@ class MultibirdEditorDialog(QDialog):
         self._mark_btn.setObjectName("secondary")
         self._mark_btn.clicked.connect(self._on_remark)
         btn_row.addWidget(self._mark_btn)
+        self._unknown_btn = QPushButton("未定种")
+        self._unknown_btn.setObjectName("secondary")
+        self._unknown_btn.setToolTip("清除这只鸟的种名，保留鸟框和照片星级")
+        self._unknown_btn.clicked.connect(self._on_unknown)
+        btn_row.addWidget(self._unknown_btn)
         self._delete_btn = QPushButton("删框")
+        self._delete_btn.setToolTip("仅软删当前误检框或重复框，保存后生效")
         self._delete_btn.setObjectName("tertiary")
         self._delete_btn.clicked.connect(self._on_delete)
         btn_row.addWidget(self._delete_btn)
+        for button in (self._mark_btn, self._unknown_btn, self._delete_btn):
+            button.setEnabled(False)
         box_lay.addLayout(btn_row)
         right_lay.addWidget(box)
 
@@ -951,6 +962,7 @@ class MultibirdEditorDialog(QDialog):
             self._nav_counter.setText("-")
             self._info_label.setText("-")
             self._mark_btn.setEnabled(False)
+            self._unknown_btn.setEnabled(False)
             self._delete_btn.setEnabled(False)
             return
         # 导航计数：当前序号/可见总数（筛选时为匹配数）
@@ -961,6 +973,7 @@ class MultibirdEditorDialog(QDialog):
             pos = 0
         self._nav_counter.setText(f"{pos + 1}/{len(visible)}")
         self._mark_btn.setEnabled(True)
+        self._unknown_btn.setEnabled(bool(det.get("species")))
         self._delete_btn.setEnabled(True)
         self._show_crop(det)
         # 信息行：物种/置信度/来源(人工|AI)/面积
@@ -1166,6 +1179,7 @@ class MultibirdEditorDialog(QDialog):
         self._rebuild_main_checkboxes()
         self._rebuild_species_chips()
         self._refresh_selection_ui()
+        self._refresh_info_bar()
         self._canvas.update()
 
     def _chips_state(self) -> dict:
@@ -1198,12 +1212,14 @@ class MultibirdEditorDialog(QDialog):
         exposure = proc.get("exposure_status")
         if exposure:
             parts.append(str(exposure))
-        sm = proc.get("species_main") or {}
-        main_name = sm.get("cn") or sm.get("en")
-        if main_name:
-            conf = sm.get("confidence")
-            conf_txt = f" {conf:.0f}%" if conf is not None else ""
-            parts.append(f"主鸟 {main_name}{conf_txt}")
+        # 展示待保存的主鸟选择，清种或删框后不沿用机器标签。
+        # Show pending mains without reviving a label after a clear or delete.
+        choices = {c["bird_index"]: c["cn"] for c in self._main_candidates()}
+        names = [choices[i] for i in self._main_indexes if i in choices]
+        if names:
+            parts.append("主鸟 " + "、".join(names))
+        elif self._initial_main_indexes:
+            parts.append("未指定主鸟种")
         self._info_bar.setText("  |  ".join(parts))
 
     # ------------------------------------------------------------------
@@ -1281,21 +1297,36 @@ class MultibirdEditorDialog(QDialog):
         latin = dialog.selected_latin or ""
         if not (cn or en or latin):
             return
-        old = copy.deepcopy(det.get("species"))
-        # 未分类框的 species 是 None：{} 默认值只在键缺失时生效，
-        # 必须用 `or {}` 防 AttributeError（改种未分类鸟的真实回归 bug）
-        # Unclassified boxes carry species=None; `or {}` avoids the
-        # AttributeError that silently killed the rename.
-        prev_species = det.get("species") or {}
-        det["species"] = {
+        self._set_species(det, {
             "cn": cn, "en": en, "scientific": latin,
             "confidence": None, "class_id": None,
-            "gbif_rarity_100": prev_species.get("gbif_rarity_100"),
-        }
+            "gbif_rarity_100": None, "china_protection_level": None,
+        })
+
+    def _on_unknown(self) -> None:
+        """保留这只鸟，撤销不可靠的种名。 / Keep the bird but withdraw its label."""
+        det = self._selected_det()
+        if det and det.get("species"):
+            self._set_species(det, None)
+
+    def _set_species(self, det: dict, species: Optional[dict]) -> None:
+        """
+        暂存单框改种或未定种，保存前允许取消。旧值写入编辑历史。
+        Stage one label or an unknown bird for review. Log the old identification
+        and keep changes local until the user saves.
+        """
+        old = copy.deepcopy(det.get("species"))
+        idx = det["index"]
+        det["species"] = species
         det["edited"] = True
-        self._species_updates[det.get("index")] = (cn, en, latin)
-        self._append_edit("species_set", det.get("index"),
-                          old=old, new=det["species"])
+        det["notable"] = False
+        det["notable_reason"] = None
+        names = species or {}
+        self._species_updates[idx] = (
+            names.get("cn") or None, names.get("en") or None, names.get("scientific") or None,
+        )
+        self._append_edit("species_set", idx, old=old, new=species)
+        self._canvas.set_highlight_keys(None)
         self._refresh_selection_ui()
         self._canvas.update()
         self._rebuild_main_checkboxes()
@@ -1316,6 +1347,7 @@ class MultibirdEditorDialog(QDialog):
         self._canvas.update()
         self._rebuild_main_checkboxes()
         self._rebuild_species_chips()
+        self._refresh_info_bar()
 
     def _append_edit(self, action: str, bird_index: Optional[int],
                      old=None, new=None) -> None:
@@ -1369,8 +1401,13 @@ class MultibirdEditorDialog(QDialog):
         existing = (self._data or {}).get("main_species") or []
         idx = [e.get("bird_index") for e in existing
                if isinstance(e, dict) and e.get("bird_index") is not None]
-        if idx:
+        if idx or "main_species" in self._data:
             return idx
+        processing = self._data.get("processing") or {}
+        if "species_main" in processing:
+            accepted = processing["species_main"] or {}
+            if not (accepted.get("cn") or accepted.get("en")):
+                return []
         return [
             det["index"] for det in (self._data or {}).get("detections") or []
             if det.get("is_selected") and not det.get("deleted") and det.get("species")
@@ -1436,6 +1473,7 @@ class MultibirdEditorDialog(QDialog):
         self._main_indexes = [
             cand["bird_index"] for cand, cb in zip(cands, self._main_checkboxes)
             if cb.isChecked()]
+        self._refresh_info_bar()
 
     # ------------------------------------------------------------------
     # 保存 / save
@@ -1477,7 +1515,10 @@ class MultibirdEditorDialog(QDialog):
         label clears the photo species without changing its rating. Roll back
         DB writes if the JSON write fails and propagate errors to the dialog.
         """
-        from core.sidecar_export import _atomic_write_json, export_directory_sidecars
+        from core.bird_review import review_transaction
+        from core.sidecar_export import (
+            _atomic_write_json, _load_existing_payload, _export_stamp, export_directory_sidecars,
+        )
         from tools.report_db import ReportDB
 
         if not os.path.isfile(os.path.join(self._directory, ".superpicky", "report.db")):
@@ -1485,28 +1526,43 @@ class MultibirdEditorDialog(QDialog):
         selected = [m["bird_index"] for m in main_species]
         deleted = [d["index"] for d in self._data["detections"] if d.get("deleted")]
         with ReportDB(self._directory) as db:
-            with db.atomic():
+            with review_transaction(db) as backups:
+                latest = _load_existing_payload(self._json_path, strict=True)
+                if not latest or any(
+                    latest.get(key) != self._opened_data.get(key)
+                    for key in ("main_species", "detections", "edits")
+                ):
+                    raise ValueError("鸟框或标注已变化，请重新打开 / Bird edits changed. Reload.")
                 current = db.get_photo(self._prefix)
                 if not current or not current.get("has_bird"):
                     raise ValueError("照片记录已改变，请重新打开 / Photo changed. Reload it.")
-                live = {d["bird_index"] for d in db.get_detections(self._prefix)
+                rows = db.get_detections(self._prefix)
+                if latest.get("_export_stamp") != _export_stamp(current, rows):
+                    raise ValueError("数据库与标注已不一致，请刷新 / Stale database record")
+                live = {d["bird_index"] for d in rows
                         if not d.get("deleted")}
                 if not set(selected).union(self._species_updates).issubset(live):
                     raise ValueError("检测框已改变，请重新打开 / Detection changed. Reload it.")
                 for idx, (cn, en, sci) in self._species_updates.items():
                     if idx not in deleted:
-                        db.update_detection_species(self._prefix, idx, cn, en, sci or None)
+                        db.update_detection_species(
+                            self._prefix, idx, cn, en, sci or None, clear_prediction=True
+                        )
                 if deleted:
                     db.soft_delete_detections(self._prefix, deleted)
                 if selected or self._initial_main_indexes:
                     db.update_detection_selection(self._prefix, selected)
-                    first = main_species[0] if main_species else {}
-                    db.update_photo(self._prefix, {
-                        "bird_species_cn": first.get("cn") or None,
-                        "bird_species_en": first.get("en") or None,
-                    })
+                    db.set_reviewed_main(self._prefix, main_species[0] if main_species else None)
                     for det in self._data["detections"]:
                         det["is_selected"] = det["index"] in selected
-                _atomic_write_json(self._json_path, self._data)
-            export_directory_sidecars(
-                db, self._directory, only_filenames=[self._prefix], log=lambda *_: None, strict=True)
+                # 仅合并编辑字段，保留最新评级、路径和导出戳。
+                # Merge only review fields, preserving current rating, paths and export stamp.
+                original = dict(latest)
+                for key in ("main_species", "detections", "edits"):
+                    if key in self._data:
+                        latest[key] = self._data[key]
+                _atomic_write_json(self._json_path, latest)
+                backups[self._json_path] = original
+                export_directory_sidecars(
+                    db, self._directory, only_filenames=[self._prefix],
+                    log=lambda *_: None, strict=True)

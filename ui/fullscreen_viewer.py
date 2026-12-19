@@ -829,7 +829,6 @@ class FullscreenViewer(QWidget):
     burst_sequence_requested = Signal(dict)
     delete_requested = Signal(dict)   # 功能1：携带当前 photo dict
     context_menu_requested = Signal(dict, object)   # (photo, QPoint全局坐标)
-    species_edit_requested = Signal(dict)   # 左栏「编辑鸟种」→ 父窗口复用既有处理
     crop_advice_requested = Signal(dict)    # 左栏「裁剪建议」→ 父窗口复用既有处理
     auto_retouch_requested = Signal(dict)   # 左栏「自动修图」→ 打开工作区直接进自动修图
     multibird_edit_requested = Signal(dict) # 左栏「多鸟编辑」→ 打开多鸟编辑对话框
@@ -1056,9 +1055,6 @@ class FullscreenViewer(QWidget):
 
         # —— 编辑组(横线分隔) ——
         v.addWidget(self._hline())
-        self._edit_species_btn = self._tool_btn("square-pen.svg", self.i18n.t("fullscreen.tb_species"),
-                                                self._on_edit_species_clicked)
-        v.addWidget(self._edit_species_btn)
         # 多鸟编辑：逐鸟核对/改种/删框 + 星级快调（与右键菜单同一对话框）
         # Multi-bird edit: per-bird review + quick rating (same dialog as
         # the context-menu entry).
@@ -1188,13 +1184,8 @@ class FullscreenViewer(QWidget):
         self._set_toggle_state(self._focus_btn, visible)
 
     # ------------------------------------------------------------------
-    #  左栏新增动作:编辑鸟种 / 裁剪建议 / 全图特写切换
+    #  左栏操作 / Toolbar actions
     # ------------------------------------------------------------------
-
-    def _on_edit_species_clicked(self):
-        """发出编辑鸟种信号,由父窗口复用既有处理弹窗。"""
-        if self._current_photo:
-            self.species_edit_requested.emit(self._current_photo)
 
     def _on_multibird_edit_clicked(self):
         """发出多鸟编辑信号,由父窗口打开多鸟编辑对话框。"""

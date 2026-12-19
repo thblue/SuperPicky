@@ -564,6 +564,16 @@ def _run_command(args: argparse.Namespace) -> dict:
     Dispatch with a read-only preview by default and close on every exit.
     Return the command result or a structured validation error.
     """
+    if args.op == "review":
+        from core.bird_review import review
+
+        request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        db = _open_db(args.root, read_only=not args.apply)
+        if db is None:
+            raise ValueError("缺少 report.db / Missing report.db")
+        with db:
+            return review(db, args.root, request, apply=args.apply)
+
     if args.op == "species" and not any(
         v and v.strip() for v in (args.old_cn, args.old_en, args.old_sci)
     ):
@@ -605,6 +615,10 @@ def main() -> int:
                         help="结果 JSON 走 stdout（日志转 stderr）")
     sub = parser.add_subparsers(dest="op", required=True)
 
+    p_review = sub.add_parser("review", parents=[common],
+                              help="按指定版本逐框复核 / Review versioned boxes via UTF-8 JSON stdin")
+    p_review.add_argument("root", help="照片库目录")
+
     p_photo = sub.add_parser("photo", parents=[common],
                              help="单张照片改种 / 清除识别")
     p_photo.add_argument("root", help="照片库目录（含 .superpicky/report.db）")
@@ -636,7 +650,7 @@ def main() -> int:
         result = {"status": "error", "reason": str(error)}
 
     if args.json:
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(result, ensure_ascii=args.op == "review"))
     else:
         _log(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("status") == "ok" else 1

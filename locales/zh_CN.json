@@ -1321,7 +1321,6 @@
     "ctx_open_with": "用 {app_name} 打开",
     "ctx_add_external_app": "在设置中添加外部应用…",
     "ctx_copy_path": "复制文件路径",
-    "ctx_edit_species": "修改鸟种…",
     "ctx_multibird_edit": "多鸟编辑…",
     "copy_exif": "复制 EXIF 信息",
     "copy_exif_done": "已复制 ✓",
@@ -1474,7 +1473,6 @@
     "tb_focus": "焦点",
     "tb_lock": "锁定",
     "tb_closeup": "特写",
-    "tb_species": "编辑鸟种",
     "tb_auto": "自动修图"
   },
   "bird_species_edit": {

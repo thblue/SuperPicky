@@ -28,7 +28,7 @@ HELP_TIMEOUT_SECONDS = 120
 
 # §4 冻结：spb_rename_species.py 的子命令与选项 / Frozen surface (§4)
 RENAME_SPECIES_REQUIRED = [
-    "photo", "species",
+    "photo", "species", "review",
     "--apply", "--json",
     "--to-cn", "--to-en", "--to-sci",
     "--old-cn", "--old-en", "--old-sci",

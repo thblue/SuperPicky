@@ -47,8 +47,8 @@ and algorithm calibration/validation. Boundary vs `scripts/`: scripts_dev may to
 `scripts_dev/_backfill_sandbox/suspect_check/`，可用 `--out` 修改。
 
 ```bash
-python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --rules geo,rare,low,unknown
-python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --file IMG_001 --bird-index 1 --enhance
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --rules geo,rare,low,unknown,multi --neighbors
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --file IMG_001 --bird-index 1 --enhance --neighbors
 python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --check-files --details
 python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --birds
 python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" "麻雀" --birds
@@ -58,6 +58,10 @@ python -X utf8 scripts_dev/spb_scan_key_splits.py "<library>"
 - 默认探针运行 `geo,rare`，另可选择 `low`（低于 60%）和 `unknown`（未定种）。每个有效框独立列出，
   同照片同种按一张计。报告用实际 bird_index，单库的 `--file` 传不带扩展名的文件名，可重复。
   明确指定的框不存在时不会换用其他鸟。省略 `--bird-index` 时，单独出图优先选中框。
+- `multi` 将同一照片的多个有效框全部列出，包含高置信度的重复框和次鸟候选。规则命中只表示需要目检。
+- `--neighbors` 为同一照片生成一张共享的全帧拼图，按同库同前缀编号 -2、-1、0、+1、+2 排列，缺号留空。
+  连号不保证同一场景。先核对时间和机位，再结合特写判读。有鸟但定不了种时点「未定种」，仅明确误检或重复时点「删框」。
+  无编号、视频封面、无法解码时手工核对上下文。此选项不能与 `--no-crops` 同用。
 - 普通 RAW 在内存中提取预览，`--enhance` 全尺寸解码后做放大、降噪、对比度增强与锐化。
   若两个坐标系都可能成立，对照原图坐标特写、`*_1024.jpg` 和 `*_context.jpg` 再判断。
   增强仅辅助识别。优先在多鸟编辑器逐框修正。不要对未定种或裁错目标的图执行整张抹标。

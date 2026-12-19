@@ -107,6 +107,26 @@ def media_keys(directory: str) -> Tuple[Set[str], Set[str]]:
     return photos, videos
 
 
+def check_incremental_sidecars(directory: str, names: Set[str]) -> None:
+    """已入库有鸟的原片缺标注时停止增量导入，避免重建覆盖人工记录。
+    Fail incremental ingestion on missing exports for known bird media.
+    """
+    from tools.report_db import ReportDB
+
+    base = os.path.join(directory, ".superpicky")
+    if not names or not os.path.isfile(os.path.join(base, "report.db")):
+        return
+    with ReportDB(directory, read_only=True) as db:
+        expected = {row["filename"] for row in db.get_bird_photos()} & names
+    if expected:
+        meta = os.path.join(base, "meta")
+        with os.scandir(meta) as entries:
+            actual = {item.name for item in entries if item.is_file()}
+        missing = sorted(name for name in expected if name + ".json" not in actual)
+        if missing:
+            raise ValueError(f"缺少标注，请检查备份 / Missing sidecars: {missing[:5]}")
+
+
 def pending_media(directory: str, no_videos: bool) -> Tuple[Set[str], Set[str]]:
     """独立计算两类新增键。 / Compute missing photo and video keys separately."""
     from tools.report_db import ReportDB

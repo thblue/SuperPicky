@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """降噪对比模式流程 / denoise compare-mode flow (headless)."""
-import os
 
 import numpy as np
 import pytest
@@ -14,9 +13,6 @@ from ui import crop_studio  # noqa: E402
 
 _app = QApplication.instance() or QApplication([])  # QWidget 需 QApplication
 
-_SAMPLE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "docs", "Promotion", "wechat", "articles", "v4.3.0-rarity", "06.jpg")
 
 
 def _spin_until(pred, timeout_ms=4000):
@@ -29,8 +25,7 @@ def _spin_until(pred, timeout_ms=4000):
     t.stop()
 
 
-@pytest.mark.skipif(not os.path.exists(_SAMPLE), reason="样片缺失 / sample missing")
-def test_enter_compare_mode_updates_after(monkeypatch):
+def test_enter_compare_mode_updates_after(monkeypatch, comparison_jpeg):
     # 桩管线避免真模型/加速;after 设为可辨识常数
     monkeypatch.setattr(crop_studio, "_pipeline_enhance",
                         lambda rgb, opts, **kw: np.full_like(rgb, 7),
@@ -39,8 +34,8 @@ def test_enter_compare_mode_updates_after(monkeypatch):
     monkeypatch.setattr(
         crop_studio, "advise_crops",
         lambda p: crop_studio.CropAdviceResult(status="no_bird", bird_count=0))
-    photo = {"filename": "06.jpg", "temp_jpeg_path": _SAMPLE,
-             "current_path": _SAMPLE, "original_path": _SAMPLE}
+    photo = {"filename": "06.jpg", "temp_jpeg_path": comparison_jpeg,
+             "current_path": comparison_jpeg, "original_path": comparison_jpeg}
     w = crop_studio.CropStudio(photo, get_i18n())
 
     w._enter_compare_mode()
@@ -49,8 +44,8 @@ def test_enter_compare_mode_updates_after(monkeypatch):
     assert w._center_stack.currentWidget() is w._compare_view
     opts = w._current_enhance_opts()
     assert opts is not None and opts.denoise_on is True and opts.color_on is True
-    assert abs(opts.denoise_strength - 0.70) < 1e-6  # 降噪默认 70
-    assert abs(opts.color_strength - 0.40) < 1e-6    # 调色默认 40
+    assert abs(opts.denoise_strength - 0.90) < 1e-6  # 降噪默认 90
+    assert abs(opts.color_strength - 0.80) < 1e-6    # 调色默认 80
 
     # 防抖 400ms + 后台 worker → after 应被替换为常数 7
     _spin_until(lambda: w._compare_view._after is not None
@@ -73,14 +68,13 @@ def test_enter_compare_mode_updates_after(monkeypatch):
     w.close()  # 清理后台线程 / stop background threads
 
 
-@pytest.mark.skipif(not os.path.exists(_SAMPLE), reason="样片缺失 / sample missing")
-def test_preview_uses_crop_region(monkeypatch):
+def test_preview_uses_crop_region(monkeypatch, comparison_jpeg):
     """预览源应是裁剪区(分析图坐标),而非整帧。"""
     monkeypatch.setattr(
         crop_studio, "advise_crops",
         lambda p: crop_studio.CropAdviceResult(status="no_bird", bird_count=0))
-    photo = {"filename": "06.jpg", "temp_jpeg_path": _SAMPLE,
-             "current_path": _SAMPLE, "original_path": _SAMPLE}
+    photo = {"filename": "06.jpg", "temp_jpeg_path": comparison_jpeg,
+             "current_path": comparison_jpeg, "original_path": comparison_jpeg}
     w = crop_studio.CropStudio(photo, get_i18n())
     # 注入已知尺寸分析图 + 裁剪框 / inject known analysis image + crop box
     w._analysis_bgr = np.zeros((400, 600, 3), np.uint8)

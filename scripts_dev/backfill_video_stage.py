@@ -31,13 +31,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 import time
 from datetime import datetime
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.sqlite_utils import backup_database
 
 # 海外目录的鸟种国家码（封面无 GPS，地理过滤回落到该国家层）；
 # 未列出的目录一律 CN。香港 HK（34 种）、日本 JP（698 种）在 geo_distribution.db
@@ -130,7 +131,7 @@ def backup_report_db(dir_path: str) -> str:
     db_path = os.path.join(dir_path, ".superpicky", "report.db")
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     bak = f"{db_path}.bak_video_backfill_{ts}"
-    shutil.copy2(db_path, bak)
+    backup_database(db_path, bak)
     return bak
 
 

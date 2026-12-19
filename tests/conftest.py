@@ -44,3 +44,15 @@ def photo_library(tmp_path):
     db.insert_photo({"filename": "IMG_0002.CR3", "has_bird": 0})
     yield db, library
     db.close()
+
+
+@pytest.fixture
+def comparison_jpeg(tmp_path) -> str:
+    """为对比视图生成有纹理的临时样片。 / Build a textured JPEG for comparison views."""
+    import numpy as np
+    from PIL import Image
+
+    path = tmp_path / "06.jpg"
+    image = np.random.default_rng(42).integers(0, 256, size=(400, 600, 3), dtype=np.uint8)
+    Image.fromarray(image).save(path)
+    return str(path)

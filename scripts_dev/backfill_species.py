@@ -37,13 +37,14 @@ smart_square_crop(0.15 padding) → identify_bird(preloaded_crop, 地理过滤)�
 import argparse
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.sqlite_utils import backup_database
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -296,7 +297,7 @@ def repair_photos_rarity(root: str, db_path: str, execute: bool,
 
     ts = time.strftime("%Y%m%d_%H%M%S")
     bak = db_path + f".bak_修复稀有度_{ts}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     log(f"📦 已备份: {os.path.basename(bak)}")
 
     conn = sqlite3.connect(db_path)
@@ -551,7 +552,7 @@ def main() -> int:
 
     ts = time.strftime("%Y%m%d_%H%M%S")
     bak = db_path + f".bak_补种{args.threshold:.0f}_{ts}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     print(f"📦 已备份: {os.path.basename(bak)}")
 
     meta_dir = os.path.join(root, ".superpicky", "meta")

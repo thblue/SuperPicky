@@ -41,30 +41,35 @@ and algorithm calibration/validation. Boundary vs `scripts/`: scripts_dev may to
 | `diag_missed_detection.py` | 漏检诊断：对单张 RAW 复现「主检 640 / 补救 1024 / 单张全分辨率」三条 YOLO 链路并输出原始分数（只读） |
 | `scan_no_bird_rescue.py` | 无鸟照片补救扫描报告：用当前守门逻辑重判目录内全部 has_bird=0 照片并列出可救回清单；不写 report.db，仅重新生成无鸟预览到应用自管缓存 |
 
-## 复核与视频巡检 / Review and video audits
+## 多鸟复核与视频巡检 / Multi-bird review and video audits
 
-从项目根目录运行。以下命令只读查询数据库，示例路径请换成目标库。
-Run from the project root with your own library paths. Database queries are read-only.
+从项目根目录用虚拟环境解释器运行。用实际目录替换占位符。数据库只读，复核图默认写入
+`scripts_dev/_backfill_sandbox/suspect_check/`，可用 `--out` 修改。
 
 ```bash
-python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --enhance
-python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --file IMG_001 --file IMG_002 --enhance
-python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --details
-python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" "麻雀"
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --rules geo,rare,low,unknown
+python -X utf8 scripts_dev/spb_check_suspects.py "<library>" --file IMG_001 --bird-index 1 --enhance
+python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --check-files --details
+python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" --birds
+python -X utf8 scripts_dev/spb_audit_video_species.py "<root>" "麻雀" --birds
+python -X utf8 scripts_dev/spb_scan_key_splits.py "<library>"
 ```
 
-- 探针默认输出 `*_review.jpg`，普通 RAW 预览沿用应用缓存。加 `--enhance` 在内存中全尺寸解码 RAW，
-  对主鸟特写放大、降噪、增强对比度并锐化，输出 `*_enh.jpg`（长边最多 1400 像素）。
-  复核图与报告默认保存到 `_backfill_sandbox/suspect_check/`，可用 `--out` 指定其他目录。
-  指定 `--file` 时只处理单库列出的文件名（不带扩展名），跳过自动筛查和报告。增强图仅供辅助复核。
-- 视频巡检递归查找根目录及下级目录的 `.superpicky/report.db`，按库汇总 `*_vcover` 行。
-  `--details` 显示有鸟封面的明细。可选中文名按包含匹配，筛选后自动显示明细。
-  未找到库或存在读取失败时返回 1，注意查看错误输出中的跳过记录。
+- 默认探针运行 `geo,rare`，另可选择 `low`（低于 60%）和 `unknown`（未定种）。每个有效框独立列出，
+  同照片同种按一张计。报告用实际 bird_index，单库的 `--file` 传不带扩展名的文件名，可重复。
+  明确指定的框不存在时不会换用其他鸟。省略 `--bird-index` 时，单独出图优先选中框。
+- 普通 RAW 在内存中提取预览，`--enhance` 全尺寸解码后做放大、降噪、对比度增强与锐化。
+  若两个坐标系都可能成立，对照原图坐标特写、`*_1024.jpg` 和 `*_context.jpg` 再判断。
+  增强仅辅助识别。优先在多鸟编辑器逐框修正。不要对未定种或裁错目标的图执行整张抹标。
+- 视频巡检按库汇总，`--details` 显示有鸟封面，`--birds` 逐框检索含次鸟的记录。
+  `--check-files` 对账顶层视频键，提示缺封面和有鸟高星但缺框的记录，出现待核对项或读取失败返回 1。
+  归类后视频可能已离开顶层，须结合运行前键集合。键分裂巡检按框核对三名，返回 0 通过、1 冲突、2 错误、3 未完整核验。
+- 写入前通过 `tools.sqlite_utils.backup_database` 获取包含已提交 WAL 数据的快照。目标已存在时会中止。
+  该快照只包含数据库，重跑或整批修正前还需在停止编辑后另存 `.superpicky/meta/`。
 
-The probe uses cached RAW previews by default. Use `--enhance` for in-memory RAW development
-and enhanced crops, or repeat `--file` with extensionless names to bypass automatic screening
-and reports for one library. The video audit recursively summarizes cover rows. Add
-`--details` or a Chinese name substring to list bird covers. Missing or partial scans exit with 1.
+Run with the project interpreter. Review each bird by file and index. Both RAW modes decode in memory.
+Compare both candidate views with the overview when coordinates are ambiguous. Video audits can list
+secondary birds and check missing covers. Preserve uncertain records and back up manual edits separately.
 
 ## 本地目录（不入库）/ Local-only dirs (untracked)
 

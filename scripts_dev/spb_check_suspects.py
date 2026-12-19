@@ -1,32 +1,27 @@
 #!/usr/bin/env python3
 """
-可疑鸟种探针：分布存疑 + 单张稀有（batch-identify skill 第 6 节的自动清单生成器）。
+可疑鸟种探针：分布存疑 + 少见种（batch-identify skill 第 3 节的自动清单生成器）。
 
-把 skill 第 6 节「可疑鸟种目视复核」里原本靠人工判断的两个必检规则机械化：
+默认检查分布和出现频次，可加 low（低于 60%）和 unknown（未定种）。
+Check range and frequency by default. Add low or unknown to include uncertain birds.
 
 - 规则 A「分布存疑」：照片有 GPS，但其鸟种的 class_id 在 GBIF 分布库
   （birdid/data/geo_distribution.db）的本格 / 3x3 邻域 / 国家三层**全部无
   记录**——即识别时跌穿全部分布层、靠无过滤兜底认出的情形（博物馆标本、
   图册/明信片翻拍、跨半球误判的重灾区）。无 GPS 时默认按国家判定。
-- 规则 B「单张稀有」：该库内某鸟种照片数 ≤ --max-species-photos（默认 2，
-  与 6.4「≤2 张有星种全量目检」同口径）且至少一张有星（rating ≥ 1）。
+- 规则 B「少见种」：该库内某鸟种照片数 ≤ --max-species-photos（默认 2，
+  与第 3 节「≤2 张有星种全量目检」同口径）且至少一张有星（rating ≥ 1）。
 
-两类命中均生成主鸟特写供人工复核。增强模式在内存中解码 RAW，
-普通模式沿用应用的 RAW 预览缓存。两者均以只读方式查询数据库。
+按检测框生成复核图，支持多主鸟和次鸟。RAW 在内存中解码，数据库以只读模式打开。
+Generate read-only per-detection review crops, including secondary birds.
 
 用法:
     python scripts_dev/spb_check_suspects.py <库根目录>... [--max-species-photos 2]
         [--no-crops | --enhance] [--out <目录>]
     python scripts_dev/spb_check_suspects.py <单个库> --file <文件名前缀> [--enhance]
 
-清单生成后按 skill 6.4 的定案手法处理：能确认的保留 / 改种
-（spb_rename_species photo），明显无鸟或标本图册的
-`photo --wipe --apply` 抹标，拿不准的保留原判进汇报。
-
-Suspect-species probe for the batch-identify skill: mechanizes the two
-mandatory review rules (species absent from ALL GBIF distribution tiers
-despite GPS; species with <=2 photos in the library). Reads databases in read-only mode. Enhanced
-RAW crops use in-memory development. Ordinary RAW crops use the app cache.
+仅供目检。使用多鸟编辑器按框修正，无法确认时保留原记录。
+Inspect each box in the multi-bird editor and preserve uncertain identifications.
 """
 
 from __future__ import annotations
@@ -44,14 +39,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from constants import RAW_EXTENSIONS
 from scripts_dev.backfill_net_image_gate import find_library_dirs
-from scripts_dev.review_db import open_readonly
+from tools.sqlite_utils import open_readonly
 
 if TYPE_CHECKING:
     import numpy as np
 
 # 复核图默认输出根（沙盒内，gitignored）
 # Default output root for review crops (inside the sandbox, gitignored).
-_DEFAULT_OUT = os.path.join('scripts_dev', '_backfill_sandbox', 'suspect_check')
+_DEFAULT_OUT = os.path.join("scripts_dev", "_backfill_sandbox", "suspect_check")
 
 _DATA_DIR = Path(__file__).resolve().parents[1] / "birdid" / "data"
 _GEO_DB = _DATA_DIR / "geo_distribution.db"
@@ -78,22 +73,25 @@ def load_class_ids(species_names: set[str]) -> dict[str, list[int]]:
             cur.execute(
                 "SELECT model_class_id FROM BirdCountInfo "
                 "WHERE chinese_simplified = ? AND model_class_id IS NOT NULL",
-                (name,))
+                (name,),
+            )
             ids = [r[0] for r in cur.fetchall()]
             if not ids:
                 cur.execute(
                     "SELECT model_class_id FROM BirdCountInfo "
                     "WHERE chinese_simplified LIKE ? AND model_class_id IS NOT NULL "
                     "LIMIT 3",
-                    (f'%{name}%',))
+                    (f"%{name}%",),
+                )
                 ids = [r[0] for r in cur.fetchall()]
             if ids:
                 mapping[name] = ids
     return mapping
 
 
-def geo_presence(class_ids: list[int], lat: float, lon: float,
-                 country: str | None) -> dict[str, bool]:
+def geo_presence(
+    class_ids: list[int], lat: float, lon: float, country: str | None
+) -> dict[str, bool]:
     """
     查一个鸟种在照片坐标处的三层分布命中情况（本格 / 3x3 邻域 / 国家）。
 
@@ -110,68 +108,81 @@ def geo_presence(class_ids: list[int], lat: float, lon: float,
     tiers of the GBIF distribution DB at the photo's coordinates.
     """
     lat_bin, lon_bin = int(lat // 1), int(lon // 1)
-    cell = (max(-90, min(89, lat_bin)) + 90) * 360 + (max(-180, min(179, lon_bin)) + 180)
-    neigh = [(la + 90) * 360 + ((lo + 180) % 360)
-             for la in (lat_bin - 1, lat_bin, lat_bin + 1)
-             for lo in (lon_bin - 1, lon_bin, lon_bin + 1)]
+    cell = (max(-90, min(89, lat_bin)) + 90) * 360 + (
+        max(-180, min(179, lon_bin)) + 180
+    )
+    neigh = [
+        (la + 90) * 360 + ((lo + 180) % 360)
+        for la in (lat_bin - 1, lat_bin, lat_bin + 1)
+        for lo in (lon_bin - 1, lon_bin, lon_bin + 1)
+    ]
     with open_readonly(_GEO_DB) as conn:
         cur = conn.cursor()
         hit_cell = hit_nb = hit_cty = False
-        ph = ','.join('?' * len(neigh))
+        ph = ",".join("?" * len(neigh))
         for cid in class_ids:
-            if not hit_cell and cur.execute(
+            if (
+                not hit_cell
+                and cur.execute(
                     "SELECT 1 FROM cell_species WHERE cell_id=? AND class_id=?",
-                    (cell, cid)).fetchone():
+                    (cell, cid),
+                ).fetchone()
+            ):
                 hit_cell = True
-            if not hit_nb and cur.execute(
+            if (
+                not hit_nb
+                and cur.execute(
                     f"SELECT 1 FROM cell_species WHERE class_id=? AND cell_id IN ({ph})",
-                    [cid] + neigh).fetchone():
+                    [cid] + neigh,
+                ).fetchone()
+            ):
                 hit_nb = True
-            if country and not hit_cty and cur.execute(
+            if (
+                country
+                and not hit_cty
+                and cur.execute(
                     "SELECT 1 FROM country_species WHERE country=? AND class_id=?",
-                    (country, cid)).fetchone():
+                    (country, cid),
+                ).fetchone()
+            ):
                 hit_cty = True
             if hit_cell and hit_nb and (hit_cty or not country):
                 break
-    return {'cell': hit_cell, 'neighborhood': hit_nb, 'country': hit_cty}
+    return {"cell": hit_cell, "neighborhood": hit_nb, "country": hit_cty}
 
 
 def collect_rows(photo_dir: str) -> list[dict]:
     """
-    拉一个库里全部有鸟且有种的 photos 行（含 video 封面行）。
-
-    参数:
-    photo_dir (str): 照片库目录
-
-    返回:
-    List[Dict]: photos 行列表
-
-    Fetch all identified-bird photo rows of one library.
+    为每个有效框保留独立的种名、序号和置信度，无框的照片保留为待核对记录。
+    Return one record per live box with its own species, index and confidence.
+    Keep photo-only rows for manual inspection without inventing a box.
     """
-    # 避免 ReportDB 初始化建表或迁移旧库。只读复核所需的检测字段。
-    # Avoid ReportDB schema initialization and migration. Read only review fields.
     with open_readonly(Path(photo_dir) / ".superpicky" / "report.db") as conn:
-        photos = {
-            row["filename"]: dict(row)
-            for row in conn.execute("SELECT * FROM photos ORDER BY filename")
-        }
-        rows = [
-            row for row in photos.values()
-            if row["has_bird"] and (row["bird_species_cn"] or row["bird_species_en"])
-        ]
-        # 低置信鸟种可能仅在检测表，按置信度取最高的未删除记录。
-        # Unadopted species may only exist on detections. Prefer the best live one.
-        have = {row["filename"] for row in rows}
-        for det in conn.execute(
-            "SELECT filename, species_cn FROM bird_detections "
-            "WHERE deleted=0 AND species_cn != '' "
-            "ORDER BY filename, coalesce(species_confidence, 0) DESC, bird_index"
-        ):
-            name = det["filename"]
-            if name in photos and name not in have:
-                rows.append(dict(photos[name], bird_species_cn=det["species_cn"]))
-                have.add(name)
-        return rows
+        rows = conn.execute(
+            "SELECT p.filename, p.rating, p.gps_latitude, p.gps_longitude, "
+            "p.bird_species_cn, p.bird_species_en, p.birdid_confidence, "
+            "d.bird_index, d.is_selected, d.species_cn, d.species_en, d.species_confidence, "
+            "COUNT(CASE WHEN d.is_selected=1 THEN 1 END) OVER (PARTITION BY p.filename) AS main_count "
+            "FROM photos p LEFT JOIN bird_detections d ON d.filename=p.filename "
+            "AND COALESCE(d.deleted,0)=0 WHERE p.has_bird=1 "
+            "ORDER BY p.filename,d.is_selected,d.bird_index"
+        )
+        result = []
+        for record in rows:
+            row = dict(record)
+            if row["bird_index"] is not None:
+                # 只有唯一主框可借用历史照片标签。 / Only a unique main may inherit a legacy label.
+                if (
+                    row["species_cn"]
+                    or row["species_en"]
+                    or not row["is_selected"]
+                    or row["main_count"] != 1
+                ):
+                    row["bird_species_cn"] = row["species_cn"]
+                    row["bird_species_en"] = row["species_en"]
+                    row["birdid_confidence"] = row["species_confidence"]
+            result.append(row)
+        return result
 
 
 def geo_presence_country(class_ids: list[int], country: str) -> bool:
@@ -190,81 +201,80 @@ def geo_presence_country(class_ids: list[int], country: str) -> bool:
     """
     with open_readonly(_GEO_DB) as conn:
         cur = conn.cursor()
-        ph = ','.join('?' * len(class_ids))
+        ph = ",".join("?" * len(class_ids))
         row = cur.execute(
             f"SELECT 1 FROM country_species WHERE country=? "
             f"AND class_id IN ({ph}) LIMIT 1",
-            [country] + list(class_ids)).fetchone()
+            [country] + list(class_ids),
+        ).fetchone()
         return row is not None
 
 
-def find_suspects(photo_dir: str, max_species_photos: int,
-                  country_resolver,
-                  no_gps_country: str | None = 'CN') -> tuple[list[dict], list[dict]]:
+def find_suspects(
+    photo_dir: str,
+    max_species_photos: int,
+    country_resolver,
+    no_gps_country: str | None = "CN",
+    *,
+    rules: set[str] | None = None,
+) -> list[dict]:
     """
-    对一个库执行两条探针规则，返回 (分布存疑, 单张稀有) 两组命中行。
-
-    参数:
-    photo_dir (str): 照片库目录
-    max_species_photos (int): 规则 B 的种照片数上限
-    country_resolver: GPS → ISO 国家代码函数（可返回 None）
-    no_gps_country (Optional[str]): 无 GPS 照片规则 A2 的国家码
-        （默认 'CN'，与识别管线 DEFAULT_COUNTRY_NO_GPS 同源；None=跳过 A2）
-
-    返回:
-    Tuple[List[Dict], List[Dict]]: 各行附加 _rules/_geo/_reasons 字段
-
-    Run both probe rules on one library.
+    按框计算命中规则，按不同文件计稀有度。返回指定规则并集，同一框仅出现一次。
+    Calculate rule membership per detection and rarity by distinct files.
+    Return the union of requested rules, with each detection listed once.
     """
+    wanted = rules if rules is not None else {"geo", "rare"}
     rows = collect_rows(photo_dir)
-    species_names = {r['bird_species_cn'] for r in rows if r.get('bird_species_cn')}
-    class_map = load_class_ids(species_names) if species_names else {}
+    species_names = {r["bird_species_cn"] for r in rows if r.get("bird_species_cn")}
+    class_map = (
+        load_class_ids(species_names) if "geo" in wanted and species_names else {}
+    )
 
     # 规则 A1：有 GPS 且三层全无记录；规则 A2：无 GPS 按国家码只查国家层
-    #（与识别管线 DEFAULT_COUNTRY_NO_GPS 同源默认 CN，旅外库用
+    # （与识别管线 DEFAULT_COUNTRY_NO_GPS 同源默认 CN，旅外库用
     # --no-gps-country 覆盖；只查国家层是因为无格心坐标算不了本格/邻域）
-    geo_suspects: list[dict] = []
     for r in rows:
-        lat, lon = r.get('gps_latitude'), r.get('gps_longitude')
-        ids = class_map.get(r.get('bird_species_cn') or '', [])
+        lat, lon = r.get("gps_latitude"), r.get("gps_longitude")
+        ids = class_map.get(r.get("bird_species_cn") or "", [])
         if not ids:
             continue
         if lat is not None and lon is not None:
             country = country_resolver(lat, lon)
             presence = geo_presence(ids, lat, lon, country)
-            if not (presence['cell'] or presence['neighborhood']
-                    or presence['country']):
-                r['_rules'] = ['geo']
-                r['_geo'] = presence
-                r['_country'] = country
-                r['_geo_basis'] = 'gps'
-                geo_suspects.append(r)
+            if not (
+                presence["cell"] or presence["neighborhood"] or presence["country"]
+            ):
+                r["_rules"] = ["geo"]
+                r["_geo"] = presence
+                r["_country"] = country
+                r["_geo_basis"] = "gps"
         elif no_gps_country and not geo_presence_country(ids, no_gps_country):
-            r['_rules'] = ['geo']
-            r['_geo'] = {'cell': None, 'neighborhood': None,
-                         'country': False}
-            r['_country'] = no_gps_country
-            r['_geo_basis'] = 'no-gps'
-            geo_suspects.append(r)
+            r["_rules"] = ["geo"]
+            r["_geo"] = {"cell": None, "neighborhood": None, "country": False}
+            r["_country"] = no_gps_country
+            r["_geo_basis"] = "no-gps"
 
-    # 规则 B：种照片数 ≤ 上限且至少一张有星（rating ≥ 1）
+    # 同一照片的多个同种框只计一张；命中后仍逐框展示。
+    # Count distinct photos per species but keep all matching boxes.
     by_species: dict[str, list[dict]] = {}
-    for r in rows:
-        by_species.setdefault(r['bird_species_cn'], []).append(r)
-    rare_suspects: list[dict] = []
+    for row in rows:
+        hits = row.setdefault("_rules", [])
+        name = row["bird_species_cn"] or row["bird_species_en"]
+        if not name:
+            hits.append("unknown")
+            continue
+        if row["birdid_confidence"] is not None and row["birdid_confidence"] < 60:
+            hits.append("low")
+        by_species.setdefault(name, []).append(row)
     for group in by_species.values():
-        if len(group) > max_species_photos:
-            continue
-        if not any((r.get('rating') or 0) >= 1 for r in group):
-            continue
-        for r in group:
-            rules = r.get('_rules') or []
-            r['_rules'] = rules + (['rare'] if 'geo' not in rules else [])
-            if 'geo' not in rules:
-                rare_suspects.append(r)
-            else:
-                r['_rules'] = rules + ['rare']
-    return geo_suspects, rare_suspects
+        if len({r["filename"] for r in group}) <= max_species_photos and any(
+            (r["rating"] or 0) >= 1 for r in group
+        ):
+            for row in group:
+                row["_rules"].append("rare")
+    for row in rows:
+        row["_rules"] = [rule for rule in row["_rules"] if rule in wanted]
+    return [row for row in rows if row["_rules"]]
 
 
 def _load_bgr(path: str, enhance: bool = False) -> np.ndarray | None:
@@ -278,20 +288,27 @@ def _load_bgr(path: str, enhance: bool = False) -> np.ndarray | None:
 
     ext = Path(path).suffix.lower()
     if ext in RAW_EXTENSIONS:
-        if enhance:
-            import rawpy
+        import rawpy
 
-            try:
-                with rawpy.imread(path) as raw:
-                    rgb = raw.postprocess(use_camera_wb=True, half_size=False)
-                return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            except (rawpy.LibRawError, OSError, ValueError) as error:
-                print(f"RAW 解码失败 {path}: {error}", file=sys.stderr)
-                return None
-        from tools.find_bird_util import raw_to_jpeg
-
-        path = raw_to_jpeg(path, auto_brighten=False)
-        if not path:
+        try:
+            with rawpy.imread(path) as raw:
+                if not enhance:
+                    try:
+                        thumb = raw.extract_thumb()
+                        if thumb.format == rawpy.ThumbFormat.JPEG:
+                            image = cv2.imdecode(
+                                np.frombuffer(thumb.data, np.uint8), cv2.IMREAD_COLOR
+                            )
+                            if image is not None:
+                                return image
+                        elif thumb.format == rawpy.ThumbFormat.BITMAP:
+                            return cv2.cvtColor(thumb.data, cv2.COLOR_RGB2BGR)
+                    except rawpy.LibRawError:
+                        pass
+                rgb = raw.postprocess(use_camera_wb=True, half_size=False)
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        except (rawpy.LibRawError, OSError, ValueError) as error:
+            print(f"RAW 解码失败 {path}: {error}", file=sys.stderr)
             return None
     elif ext in (".heic", ".heif", ".hif"):
         import pillow_heif
@@ -327,6 +344,82 @@ def enhance_crop(crop: np.ndarray) -> np.ndarray:
     return cv2.addWeighted(crop, 1.5, blur, -0.5, 0)
 
 
+def _write_review(path: Path, image: np.ndarray, enhance: bool = False) -> None:
+    """输出长边不超过 1400 的图，编码失败抛出 OSError。 / Write a bounded JPEG or raise OSError."""
+    import cv2
+
+    if enhance:
+        image = enhance_crop(image)
+    elif max(image.shape[:2]) > 1400:
+        h, w = image.shape[:2]
+        scale = 1400 / max(h, w)
+        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))))
+    ok, data = cv2.imencode(
+        ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92 if enhance else 90]
+    )
+    if not ok:
+        raise OSError(f"JPEG encode failed: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data.tofile(path)
+
+
+def _review_views(
+    image: np.ndarray, box: tuple[float, ...], output: Path, enhance: bool
+) -> list[str]:
+    """
+    当前框用原图坐标。历史框坐标来源不明时，同时输出可行的 1024 候选和全帧定位图。
+    Return review paths for a box. If both native and legacy coordinates fit,
+    include both crops and an annotated overview instead of guessing the origin.
+    """
+    import cv2
+
+    h, w = image.shape[:2]
+    if not all(map(math.isfinite, box)):
+        return []
+    views = []
+    for scale in dict.fromkeys((1.0, max(h, w) / 1024.0)):
+        x, y, bw, bh = (value * scale for value in box)
+        if x < 0 or y < 0 or x >= w or y >= h or x + bw > w * 1.05 or y + bh > h * 1.05:
+            continue
+        pad = (0.4 if enhance else 0.6) * max(bw, bh)
+        left, top = max(0, int(x - pad)), max(0, int(y - pad))
+        right, bottom = min(w, int(x + bw + pad)), min(h, int(y + bh + pad))
+        if left < right and top < bottom:
+            views.append(
+                (
+                    scale,
+                    (int(x), int(y)),
+                    (int(x + bw), int(y + bh)),
+                    image[top:bottom, left:right],
+                )
+            )
+    paths = []
+    overview = image.copy() if len(views) > 1 else None
+    for scale, start, end, crop in views:
+        label = "native" if scale == 1 else "1024"
+        path = output if scale == 1 else output.with_name(output.stem + "_1024.jpg")
+        _write_review(path, crop, enhance)
+        paths.append(str(path))
+        if overview is not None:
+            color = (0, 255, 0) if scale == 1 else (0, 165, 255)
+            size = max(1, max(h, w) // 700)
+            cv2.rectangle(overview, start, end, color, size)
+            cv2.putText(
+                overview,
+                label,
+                (start[0], max(start[1], size * 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                size / 4,
+                color,
+                max(1, size // 2),
+            )
+    if overview is not None:
+        context = output.with_name(output.stem + "_context.jpg")
+        _write_review(context, overview)
+        paths.append(str(context))
+    return paths
+
+
 def generate_crops(
     suspects: list[dict],
     photo_dir: str,
@@ -336,29 +429,35 @@ def generate_crops(
     enhance: bool = False,
 ) -> list[str]:
     """
-    从 photo_dir 读取 suspects 中的主鸟框，在 out_dir 输出特写并返回成功路径。
-    enhance 启用增强，python_exe 保留旧调用签名。数据库错误向上传递。
+    按文件和鸟序号出图，指定框失效时禁止回退到别的鸟。旧调用未指定序号时优先主框。
+    将全部候选路径写入每条记录的 _views，返回每条成功记录的首张路径。
 
-    Read main detections for suspects in photo_dir. Write crops to out_dir and
-    return successful paths. Set enhance for enhanced crops. Keep python_exe for
-    existing callers. Database errors propagate.
+    Render exact detections without substituting other birds. Legacy calls
+    without an index prefer the selected bird. Attach all paths to _views
+    and return one path per successful record. Keep python_exe for callers.
     """
     import cv2
 
-    os.makedirs(out_dir, exist_ok=True)
-    crops: list[str] = []
+    crops = []
+    previous = img = None
     with open_readonly(Path(photo_dir) / ".superpicky" / "report.db") as conn:
         for row in suspects:
+            row["_views"] = []
             prefix = row.get("file") or row.get("filename") or ""
-            if not prefix or Path(prefix).name != prefix:
+            index = row.get("bird_index")
+            if (
+                not prefix
+                or Path(prefix).name != prefix
+                or ("bird_index" in row and index is None)
+            ):
                 continue
             record = conn.execute(
-                "SELECT p.current_path, p.original_path, d.bbox_x, d.bbox_y, "
-                "d.bbox_w, d.bbox_h FROM photos p JOIN bird_detections d USING(filename) "
-                "WHERE p.filename=? AND d.deleted=0 AND d.bbox_x IS NOT NULL "
-                "AND d.bbox_y IS NOT NULL AND d.bbox_w>0 AND d.bbox_h>0 "
-                "ORDER BY d.is_selected DESC, d.yolo_conf DESC LIMIT 1",
-                (prefix,),
+                "SELECT p.current_path, p.original_path, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h "
+                "FROM photos p JOIN bird_detections d USING(filename) "
+                "WHERE p.filename=? AND COALESCE(d.deleted,0)=0 AND (? IS NULL OR d.bird_index=?) "
+                "AND d.bbox_x IS NOT NULL AND d.bbox_y IS NOT NULL AND d.bbox_w>0 AND d.bbox_h>0 "
+                "ORDER BY d.is_selected DESC, d.yolo_conf DESC, d.bird_index LIMIT 1",
+                (prefix, index, index),
             ).fetchone()
             if not record:
                 continue
@@ -367,37 +466,22 @@ def generate_crops(
             if src is None:
                 continue
             try:
-                img = _load_bgr(str(src), enhance)
+                if src != previous:
+                    img = _load_bgr(str(src), enhance)
+                    previous = src
                 if img is None:
                     print(f"解码失败 {src}", file=sys.stderr)
                     continue
-                h, w = img.shape[:2]
-                x, y, bw, bh = map(float, record[2:])
-                if not all(map(math.isfinite, (x, y, bw, bh))):
-                    continue
-                if x + bw > w * 1.05 or y + bh > h * 1.05:
-                    scale = max(w, h) / 1024.0
-                    x, y, bw, bh = x * scale, y * scale, bw * scale, bh * scale
-                pad = (0.4 if enhance else 0.6) * max(bw, bh)
-                x0, y0 = max(0, int(x - pad)), max(0, int(y - pad))
-                x1, y1 = min(w, int(x + bw + pad)), min(h, int(y + bh + pad))
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                crop = img[y0:y1, x0:x1]
-                ch, cw = crop.shape[:2]
-                if enhance:
-                    crop = enhance_crop(crop)
-                elif max(ch, cw) > 1400:
-                    s = 1400 / max(ch, cw)
-                    crop = cv2.resize(crop, (max(1, int(cw * s)), max(1, int(ch * s))))
-                suffix = "_enh.jpg" if enhance else "_review.jpg"
-                out_path = os.path.join(out_dir, prefix + suffix)
-                ok, buf = cv2.imencode(
-                    ".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 92 if enhance else 90]
+                folder = Path(out_dir)
+                if index is not None:
+                    folder /= f"bird_{int(index)}"
+                output = folder / (prefix + ("_enh.jpg" if enhance else "_review.jpg"))
+                views = _review_views(
+                    img, tuple(map(float, record[2:])), output, enhance
                 )
-                if ok:
-                    buf.tofile(out_path)
-                    crops.append(out_path)
+                if views:
+                    crops.append(views[0])
+                    row["_views"] = views
             except (OSError, ValueError, OverflowError, cv2.error) as error:
                 print(f"复核图生成失败 {src}: {error}", file=sys.stderr)
     return sorted(crops)
@@ -406,7 +490,7 @@ def generate_crops(
 def main() -> int:
     """生成探针报告或指定特写，返回退出码。 / Run a probe or targeted crops and return its exit code."""
     parser = argparse.ArgumentParser(
-        description="可疑鸟种探针：分布存疑（GBIF 三层全无）+ 单张稀有（种照片≤N）"
+        description="可疑鸟种探针：分布存疑（GBIF 三层全无）+ 少见种（种照片≤N）"
     )
     parser.add_argument(
         "roots", nargs="+", help="照片库根目录（递归查找 .superpicky/report.db）"
@@ -415,7 +499,7 @@ def main() -> int:
         "--max-species-photos",
         type=int,
         default=2,
-        help="规则 B：种照片数上限（默认 2，与 skill 6.4 同口径）",
+        help="规则 B：种照片数上限（默认 2，与 skill 第 3 节 同口径）",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-crops", action="store_true", help="只出清单，不生成复核图")
@@ -439,14 +523,20 @@ def main() -> int:
     parser.add_argument(
         "--rules",
         default="geo,rare",
-        help="只输出/裁剪指定规则命中（逗号分隔：geo,rare；默认全部）",
+        help="只输出/裁剪指定规则命中（geo,rare 为默认，可加 unknown 未定种、low 低于60%%）",
     )
     parser.add_argument(
         "--out",
         default=None,
         help="复核图输出根目录（默认 scripts_dev/_backfill_sandbox/suspect_check）",
     )
+    parser.add_argument("--bird-index", type=int, help="与 --file 一起指定鸟序号")
     args = parser.parse_args()
+    want = {x.strip() for x in args.rules.split(",") if x.strip()}
+    if not want or want - {"geo", "rare", "unknown", "low"}:
+        parser.error("--rules 支持 geo,rare,unknown,low")
+    if args.bird_index is not None and (not args.files or args.bird_index < 0):
+        parser.error("--bird-index 需要 --file 且序号不能为负数")
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out_root = args.out or _DEFAULT_OUT
@@ -457,15 +547,22 @@ def main() -> int:
         if not (library / ".superpicky" / "report.db").is_file():
             parser.error("--file 需要直接指定含 .superpicky/report.db 的照片库")
         names = list(dict.fromkeys(args.files))
+        targets = [{"file": name} for name in names]
+        if args.bird_index is not None:
+            for target in targets:
+                target["bird_index"] = args.bird_index
         paths = generate_crops(
-            [{"file": name} for name in names],
+            targets,
             str(library),
             os.path.join(out_root, stamp, library.name),
             sys.executable,
             enhance=args.enhance,
         )
-        for path in paths:
-            print(path)
+        for target in targets:
+            for path in target["_views"]:
+                print(path)
+            if len(target["_views"]) > 1:
+                print("坐标系待核对，请对照全帧与两张候选图")
         print(f"生成 {len(paths)}/{len(names)} 张复核图")
         return int(len(paths) != len(names))
 
@@ -483,33 +580,39 @@ def main() -> int:
 
     country = args.no_gps_country.strip().upper()
     no_gps_country = None if country in ("", "NONE") else country
+    labels = {"geo": "分布存疑", "rare": "少见种", "low": "低置信", "unknown": "未定种"}
+    totals = {key: 0 for key in labels if key in want}
+
+    def summary(counts: dict[str, int]) -> str:
+        """按启用的规则列出命中数。 / List counts for enabled rules only."""
+        return "，".join(f"{labels[key]} {count}" for key, count in counts.items())
+
     report_lines: list[str] = [
         f"# 可疑鸟种清单 {stamp}",
         (
             "规则 A=分布存疑（有 GPS：GBIF 本格/邻域/国家三层全无；"
             f"无 GPS：国家层全无，国家码={no_gps_country or '跳过'}）"
         ),
-        f"规则 B=单张稀有（种照片数≤{args.max_species_photos} 且有星）",
+        f"规则 B=少见种（种照片数≤{args.max_species_photos} 且有星）",
+        "low 为种名置信度低于 60%，unknown 为未定种。同一框可命中多项，合计只计一次。",
         "",
     ]
-    total_geo = total_rare = 0
+    total_hits = 0
     output_names: set[str] = set()
     python_exe = sys.executable
 
     for lib in libs:
-        geo, rare = find_suspects(
-            lib, args.max_species_photos, resolve_country, no_gps_country
+        hits = find_suspects(
+            lib, args.max_species_photos, resolve_country, no_gps_country, rules=want
         )
-        want = {x.strip() for x in args.rules.split(",") if x.strip()}
-        if "geo" not in want:
-            geo = []
-        if "rare" not in want:
-            rare = []
-        if not geo and not rare:
+        counts = {key: sum(key in r["_rules"] for r in hits) for key in totals}
+        for key, count in counts.items():
+            totals[key] += count
+        print(f"📋 {lib}: {summary(counts)}")
+        report_lines.extend([f"## {lib}", summary(counts), ""])
+        if not hits:
             continue
         lib_name = Path(lib).resolve().name or "library"
-        print(f"📋 {lib}: 分布存疑 {len(geo)}，单张稀有 {len(rare)}")
-        report_lines.append(f"## {lib}")
         # 同名照片库分开出图。 / Keep output from same-named libraries separate.
         folder = lib_name
         index = 1
@@ -518,16 +621,9 @@ def main() -> int:
             folder = f"{lib_name}_{index}"
         output_names.add(folder.casefold())
         crops_dir = os.path.join(out_root, stamp, folder)
-        crops = (
-            []
-            if args.no_crops
-            else generate_crops(
-                geo + rare, lib, crops_dir, python_exe, enhance=args.enhance
-            )
-        )
-        suffix = "_enh.jpg" if args.enhance else "_review.jpg"
-        crop_by_prefix = {os.path.basename(c)[: -len(suffix)]: c for c in crops}
-        for r in geo + rare:
+        if not args.no_crops:
+            generate_crops(hits, lib, crops_dir, python_exe, enhance=args.enhance)
+        for r in hits:
             rules = "+".join(r.get("_rules") or [])
             pres = r.get("_geo") or {}
             if "geo" in (r.get("_rules") or []):
@@ -540,11 +636,17 @@ def main() -> int:
             if args.no_crops:
                 crop = "（未生成）"
             else:
-                crop = crop_by_prefix.get(r["filename"], "（裁剪生成失败）")
+                views = r["_views"]
+                crop = " | ".join(views) or "（无有效定位图，待核对）"
+                if len(views) > 1:
+                    crop = "坐标系待核对 | " + crop
+            index = f"#{r['bird_index']}" if r["bird_index"] is not None else "无框"
+            confidence = r.get("birdid_confidence")
+            score = f"{confidence:.0f}%" if confidence is not None else "未知"
             line = (
-                f"- [{rules}] {r['filename']} | "
-                f"{r.get('bird_species_cn')} "
-                f"(conf {r.get('birdid_confidence') or 0:.0f}%, "
+                f"- [{rules}] {r['filename']} {index} | "
+                f"{r.get('bird_species_cn') or r.get('bird_species_en') or '未定种'} "
+                f"(conf {score}, "
                 f"{r.get('rating')}★) | {geo_txt} | {crop}"
             )
             print("   " + line)
@@ -561,19 +663,18 @@ def main() -> int:
                         f"国家={pres['country']}"
                     )
         report_lines.append("")
-        total_geo += len(geo)
-        total_rare += len(rare)
+        total_hits += len(hits)
 
+    conclusion = f"命中 {total_hits} 条，{summary(totals)}"
+    report_lines.append(conclusion)
     report_path = os.path.join(out_root, stamp, "report.md")
     os.makedirs(os.path.dirname(report_path), exist_ok=True)
     with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(report_lines) + "\n")
-    print(f"\n🏁 命中：分布存疑 {total_geo}，单张稀有 {total_rare}")
+    print(f"\n🏁 {conclusion}")
     print(f"📝 清单: {report_path}")
     if not args.no_crops:
-        print(
-            "下一步：逐张目视复核裁剪图 → 按 skill 6.4 定案（保留/改种/photo --wipe）"
-        )
+        print("按鸟序号核对复核图，无法确认时保留原记录。")
     return 0
 
 

@@ -217,6 +217,35 @@ class TestMultibirdEditor(unittest.TestCase):
         self.assertFalse(boxes[3].isChecked())
         self.assertEqual(len(self.dlg._main_keys), 3)
 
+    def test_deleted_main_does_not_erase_other_birds(self):
+        """主鸟删除后保留其他框和星级。 / Keep other birds and rating when a main is removed."""
+        from tools.report_db import ReportDB
+
+        self.dlg._data["main_species"] = [{"bird_index": 0, "cn": "泽鹬"}]
+        self.dlg._canvas.set_selected(0)
+        self.dlg._on_delete()
+        self.dlg._on_save()
+        with ReportDB(self.d, read_only=True) as db:
+            row = db.get_photo("F1")
+            self.assertEqual((row["has_bird"], row["rating"]), (1, 2))
+            self.assertIsNone(row["bird_species_cn"])
+            self.assertEqual([d["deleted"] for d in db.get_detections("F1")], [1, 0, 0])
+        with open(self.dlg._json_path, "r", encoding="utf-8") as handle:
+            self.assertFalse(json.load(handle).get("main_species"))
+
+    def test_failed_json_rolls_back(self):
+        """写 JSON 失败时数据库保持原样。 / Roll back DB writes if JSON cannot be saved."""
+        from unittest.mock import patch
+
+        from tools.report_db import ReportDB
+
+        self.dlg._species_updates[1] = ("新名", "new", "new")
+        with patch("core.sidecar_export._atomic_write_json", side_effect=OSError("full")):
+            with self.assertRaises(OSError):
+                self.dlg._sync_report_db([])
+        with ReportDB(self.d, read_only=True) as db:
+            self.assertEqual(db.get_detections("F1")[1]["species_cn"], "反嘴鹬")
+
     def test_save_writes_json_and_syncs_db(self):
         """保存：JSON 原子写（edits/main_species/edited/deleted）+ DB 物种同步。"""
         # 改一个物种 + 删一个框 + 勾两个主鸟种

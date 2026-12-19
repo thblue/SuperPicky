@@ -842,6 +842,7 @@ class MultibirdEditorDialog(QDialog):
         self._main_lay.setContentsMargins(0, 0, 0, 0)
         main_outer.addLayout(self._main_lay)
         self._main_indexes = self._default_main_indexes()
+        self._initial_main_indexes = tuple(self._main_indexes)
         self._rebuild_main_checkboxes()
         right_lay.addWidget(main_box)
 
@@ -1307,6 +1308,7 @@ class MultibirdEditorDialog(QDialog):
         if det is None:
             return
         det["deleted"] = True
+        self._main_indexes = [i for i in self._main_indexes if i != det.get("index")]
         self._append_edit("bbox_deleted", det.get("index"),
                           old=None, new=None)
         self._canvas.set_selected(-1)
@@ -1348,7 +1350,10 @@ class MultibirdEditorDialog(QDialog):
             if not species:
                 continue
             key = self._species_key(species)
-            if key not in seen:
+            # 同种多框时保留人工选中的实际序号。
+            # Preserve the chosen bird when several boxes share a species.
+            if key not in seen or (det.get("index") in self._main_indexes
+                                   and seen[key]["bird_index"] not in self._main_indexes):
                 seen[key] = {
                     "key": key,
                     "cn": species.get("cn") or species.get("en") or key,
@@ -1366,11 +1371,10 @@ class MultibirdEditorDialog(QDialog):
                if isinstance(e, dict) and e.get("bird_index") is not None]
         if idx:
             return idx
-        for det in (self._data or {}).get("detections") or []:
-            if det.get("is_selected") and not det.get("deleted") \
-                    and det.get("species"):
-                return [det.get("index")]
-        return []
+        return [
+            det["index"] for det in (self._data or {}).get("detections") or []
+            if det.get("is_selected") and not det.get("deleted") and det.get("species")
+        ][:MAX_MAIN_SPECIES]
 
     @property
     def _main_keys(self) -> List[str]:
@@ -1439,7 +1443,6 @@ class MultibirdEditorDialog(QDialog):
 
     def _on_save(self) -> None:
         """写入 sidecar JSON + 同步 report.db（物种/主鸟/删框），关闭对话框。"""
-        from core.sidecar_export import _atomic_write_json
         # 主鸟种选择写入顶层（按鸟序号映射回完整字段；序号在改种后
         # 仍指向同一只鸟，天然跟随人工改名）
         cands = {c["bird_index"]: c for c in self._main_candidates()}
@@ -1453,69 +1456,57 @@ class MultibirdEditorDialog(QDialog):
                     "bird_index": c["bird_index"],
                 })
         old_main = (self._data or {}).get("main_species")
-        if main_species and main_species != old_main:
+        if main_species != old_main and (main_species or self._initial_main_indexes):
             self._data["main_species"] = main_species
-            self._append_edit("main_species_set", None,
-                              old=old_main, new=main_species)
+            self._append_edit("main_species_set", None, old=old_main, new=main_species)
         try:
-            _atomic_write_json(self._json_path, self._data)
-        except OSError as e:
+            self._sync_report_db(main_species)
+        except Exception as error:
             from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "保存失败 Save failed", str(e))
+
+            QMessageBox.warning(self, "保存失败 Save failed", str(error))
             return
-        # V5.4 人工结果全量同步 report.db（此前只写 JSON，浏览器筛选/
-        # 召回看不到变化），并重算召回 + 增量重导出
-        self._sync_report_db(main_species)
         self.accept()
 
     def _sync_report_db(self, main_species: list) -> None:
         """
-        保存后把人工编辑同步进 report.db（只做本照片的小写入，秒级）：
+        逐框保存分类和软删除，主鸟列表的第一项同步照片表。删光主鸟时清种名并保留星级。
+        JSON 写入失败回滚数据库，错误传给对话框。只刷新当前照片。
 
-        1. 逐鸟改种 → update_detection_species（edited=1）；
-        2. 删框 → soft_delete_detections（deleted=1，只隐藏不物理删）；
-        3. 主鸟多选 → update_detection_selection + photos 表第一主鸟；
-        4. 本照片 sidecar 增量导出。
-
-        目录级的召回重算 + 全量导出不再阻塞保存（NAS 上秒十级太慢），
-        由宿主浏览器在对话框关闭后丢给后台线程执行、完成时刷新视图。
-
-        任一步失败只打印告警：sidecar JSON 已落盘（人工编辑的持久层），
-        DB 漂移会在下次批处理/导出时自愈。
-
-        Sync manual edits into report.db after save with small per-photo
-        writes only; the directory-wide recall rebuild + re-export is
-        scheduled by the host browser on a background thread.
+        Save box edits and main selections together. Removing the last main
+        label clears the photo species without changing its rating. Roll back
+        DB writes if the JSON write fails and propagate errors to the dialog.
         """
-        try:
-            from tools.report_db import ReportDB
-            from core.sidecar_export import export_directory_sidecars
-            db = ReportDB(self._directory)
-            try:
-                for idx, (cn, en, sci) in (self._species_updates or {}).items():
-                    db.update_detection_species(
-                        self._prefix, idx, cn, en, sci or None)
-                deleted_idx = [
-                    det.get("index")
-                    for det in (self._data or {}).get("detections") or []
-                    if det.get("deleted")]
-                if deleted_idx:
-                    db.soft_delete_detections(self._prefix, deleted_idx)
-                if main_species:
-                    db.update_detection_selection(
-                        self._prefix,
-                        [m["bird_index"] for m in main_species])
-                    first = main_species[0]
-                    if first.get("cn") or first.get("en"):
-                        db.update_photo(self._prefix, {
-                            "bird_species_cn": first.get("cn") or None,
-                            "bird_species_en": first.get("en") or None,
-                        })
-                export_directory_sidecars(
-                    db, self._directory, only_filenames=[self._prefix],
-                    log=lambda *_: None)
-            finally:
-                db.close()
-        except Exception as e:  # noqa: BLE001（同步失败不阻断保存）
-            print(f"⚠️ 多鸟编辑 DB 同步失败 / DB sync failed "
-                  f"[{self._prefix}]: {e}")
+        from core.sidecar_export import _atomic_write_json, export_directory_sidecars
+        from tools.report_db import ReportDB
+
+        if not os.path.isfile(os.path.join(self._directory, ".superpicky", "report.db")):
+            raise FileNotFoundError("未找到照片库 / Missing report.db")
+        selected = [m["bird_index"] for m in main_species]
+        deleted = [d["index"] for d in self._data["detections"] if d.get("deleted")]
+        with ReportDB(self._directory) as db:
+            with db.atomic():
+                current = db.get_photo(self._prefix)
+                if not current or not current.get("has_bird"):
+                    raise ValueError("照片记录已改变，请重新打开 / Photo changed. Reload it.")
+                live = {d["bird_index"] for d in db.get_detections(self._prefix)
+                        if not d.get("deleted")}
+                if not set(selected).union(self._species_updates).issubset(live):
+                    raise ValueError("检测框已改变，请重新打开 / Detection changed. Reload it.")
+                for idx, (cn, en, sci) in self._species_updates.items():
+                    if idx not in deleted:
+                        db.update_detection_species(self._prefix, idx, cn, en, sci or None)
+                if deleted:
+                    db.soft_delete_detections(self._prefix, deleted)
+                if selected or self._initial_main_indexes:
+                    db.update_detection_selection(self._prefix, selected)
+                    first = main_species[0] if main_species else {}
+                    db.update_photo(self._prefix, {
+                        "bird_species_cn": first.get("cn") or None,
+                        "bird_species_en": first.get("en") or None,
+                    })
+                    for det in self._data["detections"]:
+                        det["is_selected"] = det["index"] in selected
+                _atomic_write_json(self._json_path, self._data)
+            export_directory_sidecars(
+                db, self._directory, only_filenames=[self._prefix], log=lambda *_: None, strict=True)

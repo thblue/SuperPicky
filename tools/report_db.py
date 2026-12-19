@@ -15,8 +15,14 @@ import os
 import sqlite3
 import time
 import threading
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+
+from .sqlite_utils import connect_readonly
 from .file_utils import ensure_hidden_directory
 
 
@@ -130,6 +136,20 @@ DETECTION_COLUMNS = (
 )
 
 
+@dataclass
+class SpeciesScope:
+    """整种操作范围，按文件和鸟序号定位。 / Bulk targets by file and bird index."""
+
+    boxes: List[Tuple[str, int]] = field(default_factory=list)
+    labels: Set[str] = field(default_factory=set)
+    last_boxes: Dict[str, Optional[str]] = field(default_factory=dict)
+
+    @property
+    def files(self) -> List[str]:
+        """返回去重文件名。 / Return unique affected filenames."""
+        return sorted(self.labels | {name for name, _ in self.boxes})
+
+
 class ReportDB:
     """SQLite 报告数据库封装。
 
@@ -142,7 +162,7 @@ class ReportDB:
 
     DB_FILENAME = "report.db"
 
-    def __init__(self, directory: str):
+    def __init__(self, directory: str, *, read_only: bool = False):
         """
         初始化数据库连接。
 
@@ -154,6 +174,12 @@ class ReportDB:
         self.db_path = os.path.join(self._superpicky_dir, self.DB_FILENAME)
         # 同一连接会被主线程和后台线程复用，需要串行化访问避免事务冲突
         self._lock = threading.RLock()
+        self._grouped = False
+        if read_only:
+            # 预演禁止建目录、迁移或更改日志模式。
+            # Previews must never create directories, migrate or change journal mode.
+            self._conn = connect_readonly(Path(self.db_path))
+            return
 
         # 确保 .superpicky 目录存在并隐藏（Windows 下设置 Hidden 属性）
         ensure_hidden_directory(self._superpicky_dir)
@@ -1049,7 +1075,7 @@ class ReportDB:
             f"VALUES ({placeholders}, ?, ?)"
         )
         with self._lock:
-            with self._conn:
+            with self.atomic():
                 self._conn.execute(
                     "DELETE FROM bird_detections WHERE filename = ?",
                     (filename,)
@@ -1235,7 +1261,7 @@ class ReportDB:
         now = _now_iso()
         changed = 0
         with self._lock:
-            with self._conn:
+            with self.atomic():
                 for row in self._conn.execute(
                         "SELECT bird_index, is_selected, deleted "
                         "FROM bird_detections WHERE filename = ?",
@@ -1272,31 +1298,29 @@ class ReportDB:
         if not bird_indexes:
             return 0
         placeholders = ", ".join(["?"] * len(bird_indexes))
-        with self._lock:
+        with self.atomic():
             cursor = self._conn.execute(
                 "UPDATE bird_detections SET deleted = 1, is_selected = 0, "
                 "notable = 0, notable_reason = NULL, updated_at = ? "
                 f"WHERE filename = ? AND bird_index IN ({placeholders}) "
-                "AND deleted = 0",
+                "AND COALESCE(deleted,0) = 0",
                 (_now_iso(), filename, *bird_indexes))
             updated = cursor.rowcount
             if updated:
-                with self._conn:
-                    # 照片级召回标记同步修正：本照片的待确认种被删光时
-                    # 立即归位（不依赖后台召回重算，编辑器保存后视图
-                    # 即刻正确）
-                    # Fix photo-level notable right away so the editor
-                    # save path shows correct state without waiting for
-                    # the background recall rebuild.
-                    self._conn.execute(
-                        "UPDATE photos SET notable = "
-                        "CASE WHEN EXISTS (SELECT 1 FROM bird_detections d "
-                        "WHERE d.filename = photos.filename "
-                        "AND d.notable = 1 AND d.deleted = 0) "
-                        "THEN 1 ELSE 0 END, updated_at = ? "
-                        "WHERE filename = ? AND notable = 1",
-                        (_now_iso(), filename))
-                self._safe_commit()
+                # 照片级召回标记同步修正：本照片的待确认种被删光时
+                # 立即归位（不依赖后台召回重算，编辑器保存后视图
+                # 即刻正确）
+                # Fix photo-level notable right away so the editor
+                # save path shows correct state without waiting for
+                # the background recall rebuild.
+                self._conn.execute(
+                    "UPDATE photos SET notable = "
+                    "CASE WHEN EXISTS (SELECT 1 FROM bird_detections d "
+                    "WHERE d.filename = photos.filename "
+                    "AND d.notable = 1 AND COALESCE(d.deleted,0) = 0) "
+                    "THEN 1 ELSE 0 END, updated_at = ? "
+                    "WHERE filename = ? AND notable = 1",
+                    (_now_iso(), filename))
             return updated
 
     def soft_delete_species_detections(
@@ -1367,6 +1391,104 @@ class ReportDB:
             filenames = sorted({r[0] for r in rows})
             return filenames, len(rows)
 
+    def species_scope(
+        self, cn: Optional[str], en: Optional[str], sci: Optional[str],
+        *, other_mains: Optional[Set[str]] = None,
+    ) -> SpeciesScope:
+        """
+        按中、英、学名枚举待改的存活框、主种命中照片和删后将无框的照片。
+        仅命中照片表的历史记录没有证据证明无鸟，不能自动降星。
+
+        Return matching live boxes, photo labels and photos losing their last
+        live box. A photo-only label is never evidence of a false detection.
+        """
+        conditions, params = [], []
+        for col, value in (("species_cn", cn), ("species_en", en), ("scientific_name", sci)):
+            if value and value.strip():
+                conditions.append(f"{col} = ?")
+                params.append(value.strip())
+        scope = SpeciesScope()
+        if not conditions:
+            return scope
+        names = [v.strip() for v in (cn, en) if v and v.strip()]
+        with self._lock:
+            if names:
+                marks = ",".join("?" for _ in names)
+                scope.labels.update(row[0] for row in self._conn.execute(
+                    f"SELECT filename FROM photos WHERE bird_species_cn IN ({marks}) "
+                    f"OR bird_species_en IN ({marks})", names + names
+                ))
+            matches = " OR ".join(conditions)
+            scope.boxes.extend((row[0], row[1]) for row in self._conn.execute(
+                f"SELECT filename, bird_index FROM bird_detections "
+                f"WHERE COALESCE(deleted, 0)=0 AND ({matches})", params
+            ))
+            # 比较变更前的有效框总数与命中数，不能在软删之后再查已消失的命中框。
+            # Compare live counts before deletion, while matching boxes still exist.
+            counts = Counter(name for name, _ in scope.boxes)
+            for name, count in counts.items():
+                live = self._conn.execute(
+                    "SELECT COUNT(*) FROM bird_detections WHERE filename=? "
+                    "AND COALESCE(deleted, 0)=0", (name,)
+                ).fetchone()[0]
+                if live == count:
+                    photo = self.get_photo(name)
+                    # 不同的照片标签或人工主鸟仍是有鸟证据，不能自动降星。
+                    # A different photo label or manual main still indicates a bird.
+                    if not photo or not photo.get("has_bird"):
+                        continue
+                    other_label = name not in scope.labels and (
+                        photo.get("bird_species_cn") or photo.get("bird_species_en")
+                    )
+                    if not other_label and not (other_mains and name in other_mains):
+                        scope.last_boxes[name] = photo.get("temp_jpeg_path")
+        return scope
+
+    def change_species(
+        self,
+        old: Tuple[Optional[str], Optional[str], Optional[str]],
+        new: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None,
+        *,
+        no_bird_fields: Optional[dict] = None,
+        other_mains: Optional[Set[str]] = None,
+        class_id: Optional[int] = None,
+    ) -> SpeciesScope:
+        """
+        在同一事务内重算范围并改种或软删。只在显式传入无鸟字段时归一最后一框。
+        返回实际范围，失败回滚并抛出数据库异常。
+
+        Recompute the scope under a write lock and rename or soft-delete it.
+        Apply no_bird_fields only to photos losing their last box. Return the
+        scope or roll back and propagate the database error.
+        """
+        with self.atomic():
+            scope = self.species_scope(*old, other_mains=other_mains)
+            now = _now_iso()
+            if new is None:
+                self._conn.executemany(
+                    "UPDATE bird_detections SET deleted=1, is_selected=0, notable=0, "
+                    "notable_reason=NULL, updated_at=? WHERE filename=? AND bird_index=?",
+                    ((now, name, idx) for name, idx in scope.boxes),
+                )
+                for name in scope.files:
+                    self._conn.execute(
+                        "UPDATE photos SET notable=EXISTS(SELECT 1 FROM bird_detections "
+                        "WHERE filename=? AND notable=1 AND COALESCE(deleted,0)=0), "
+                        "updated_at=? WHERE filename=? AND notable=1", (name, now, name)
+                    )
+                if no_bird_fields:
+                    for name in scope.last_boxes:
+                        self.update_photo(name, no_bird_fields)
+            else:
+                for name, idx in scope.boxes:
+                    self.update_detection_species(name, idx, *new, class_id=class_id)
+            cn, en = (new[0], new[1]) if new else (None, None)
+            self._conn.executemany(
+                "UPDATE photos SET bird_species_cn=?, bird_species_en=?, updated_at=? WHERE filename=?",
+                ((cn or None, en or None, now, name) for name in scope.labels),
+            )
+            return scope
+
     def soft_delete_species_everywhere(
         self, species_cn: Optional[str] = None,
         species_en: Optional[str] = None,
@@ -1396,57 +1518,8 @@ class ReportDB:
         For the "the whole batch was misidentified as species X" case.
         Soft-deleted rows stay recoverable; original photos untouched.
         """
-        conds, params = [], []
-        for col, val in (("species_cn", species_cn),
-                         ("species_en", species_en),
-                         ("scientific_name", scientific_name)):
-            if isinstance(val, str) and val.strip():
-                conds.append(f"{col} = ?")
-                params.append(val.strip())
-        if not conds:
-            return [], 0
-        det_where = ("WHERE deleted = 0 AND (" + " OR ".join(conds) + ")")
-        now = _now_iso()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT filename, bird_index FROM bird_detections "
-                f"{det_where}", params).fetchall()
-            with self._conn:
-                for row in rows:
-                    self._conn.execute(
-                        "UPDATE bird_detections SET deleted = 1, "
-                        "is_selected = 0, notable = 0, notable_reason = NULL, "
-                        "updated_at = ? "
-                        "WHERE filename = ? AND bird_index = ?",
-                        (now, row[0], row[1]))
-                # 主鸟种清空（cn/en 任一命中该名字）
-                # Clear photos.main-species wherever the name matches.
-                photo_conds, photo_args = [], []
-                for col_pair_val in (species_cn, species_en):
-                    if isinstance(col_pair_val, str) and col_pair_val.strip():
-                        photo_conds.append(
-                            "(bird_species_cn = ? OR bird_species_en = ?)")
-                        photo_args.extend([col_pair_val.strip(),
-                                           col_pair_val.strip()])
-                if photo_conds:
-                    self._conn.execute(
-                        "UPDATE photos SET bird_species_cn = NULL, "
-                        "bird_species_en = NULL, updated_at = ? "
-                        "WHERE " + " OR ".join(photo_conds),
-                        [now] + photo_args)
-                # photos.notable 归位：待确认种被删光的照片立即摘标记
-                for filename in sorted({r[0] for r in rows}):
-                    self._conn.execute(
-                        "UPDATE photos SET notable = "
-                        "CASE WHEN EXISTS (SELECT 1 FROM bird_detections d "
-                        "WHERE d.filename = photos.filename "
-                        "AND d.notable = 1 AND d.deleted = 0) "
-                        "THEN 1 ELSE 0 END, updated_at = ? "
-                        "WHERE filename = ? AND notable = 1",
-                        (now, filename))
-            self._safe_commit()
-            filenames = sorted({r[0] for r in rows})
-            return filenames, len(rows)
+        scope = self.change_species((species_cn, species_en, scientific_name))
+        return scope.files, len(scope.boxes)
 
     def wipe_all_identifications(self) -> dict:
         """
@@ -1533,60 +1606,11 @@ class ReportDB:
         included) to another species directory-wide, for the
         "whole batch misidentified, correct answer known" case.
         """
-        conds, params = [], []
-        for col, val in (("species_cn", old_cn),
-                         ("species_en", old_en),
-                         ("scientific_name", old_sci)):
-            if isinstance(val, str) and val.strip():
-                conds.append(f"{col} = ?")
-                params.append(val.strip())
-        if not conds or not any(
-                isinstance(v, str) and v.strip()
-                for v in (new_cn, new_en, new_sci)):
+        new = (new_cn, new_en, new_sci)
+        if not any(v and v.strip() for v in new):
             return [], 0
-        det_where = ("WHERE deleted = 0 AND (" + " OR ".join(conds) + ")")
-        now = _now_iso()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT filename, bird_index FROM bird_detections "
-                f"{det_where}", params).fetchall()
-            with self._conn:
-                for row in rows:
-                    self._conn.execute(
-                        "UPDATE bird_detections SET species_cn = ?, "
-                        "species_en = ?, scientific_name = ?, updated_at = ? "
-                        "WHERE filename = ? AND bird_index = ?",
-                        (new_cn or None, new_en or None, new_sci or None,
-                         now, row[0], row[1]))
-                # photos 主鸟种改写（cn/en 任一命中旧名）
-                # Rewrite photos.main-species wherever the old name matches.
-                photo_conds, photo_args = [], []
-                for v in (old_cn, old_en):
-                    if isinstance(v, str) and v.strip():
-                        photo_conds.append(
-                            "(bird_species_cn = ? OR bird_species_en = ?)")
-                        photo_args.extend([v.strip(), v.strip()])
-                photo_hits: set = set()
-                if photo_conds:
-                    # 受影响清单必须并入 photos 命中——「仅 photos 行有旧名、
-                    # 无检测行」的照片（backfill 重检路径采纳的种只写 photos）
-                    # 若不并入，浏览器按清单同步 sidecar 会漏掉它们。
-                    # The affected-file list must include photos-only hits
-                    # (species adopted via the redetect path writes photos
-                    # alone); the browser syncs sidecars off this list.
-                    photo_hits = {
-                        r[0] for r in self._conn.execute(
-                            "SELECT filename FROM photos WHERE "
-                            + " OR ".join(photo_conds),
-                            photo_args).fetchall()}
-                    self._conn.execute(
-                        "UPDATE photos SET bird_species_cn = ?, "
-                        "bird_species_en = ?, updated_at = ? "
-                        "WHERE " + " OR ".join(photo_conds),
-                        [new_cn or None, new_en or None, now] + photo_args)
-            self._safe_commit()
-            filenames = sorted({r[0] for r in rows} | photo_hits)
-            return filenames, len(rows)
+        scope = self.change_species((old_cn, old_en, old_sci), new)
+        return scope.files, len(scope.boxes)
 
     def get_notable_species_counts(self) -> List[dict]:
         """
@@ -1989,9 +2013,28 @@ class ReportDB:
     #  内部方法
     # ==========================================================================
 
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """
+        将一组相关写入串行化，最外层统一提交。异常向外传递时回滚全部改动。
+        Serialize related writes. Commit at the outer boundary and roll back
+        on exceptions. Nested calls participate in the same transaction.
+        """
+        with self._lock:
+            if self._grouped:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._grouped = True
+                try:
+                    yield
+                finally:
+                    self._grouped = False
+
     def _safe_commit(self) -> None:
         """仅在存在活动事务时提交，兼容 autocommit 场景。"""
-        if not self._conn:
+        if self._grouped or not self._conn:
             return
         try:
             if self._conn.in_transaction:

@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 from dataclasses import dataclass, field
 
 from core.recursive_scanner import DEFAULT_SCAN_MAX_DEPTH, ScannedDirectory, count_photos, is_processed, scan_directories
-from core.photo_processor import directory_photo_prefixes
+from core.recursive_scanner import media_keys, pending_media
 
 
 @dataclass
@@ -113,55 +113,41 @@ class BatchProcessor:
             dir_start = time.time()
 
             try:
-                # --only-new：只检 report.db 未记录的新照片；无新增整体跳过
+                # 分别跳过没有任务的阶段。 / Skip empty stages independently.
                 only_prefixes = None
                 if only_new:
-                    from tools.report_db import ReportDB
-                    known_db = ReportDB(dir_path)
-                    try:
-                        known = known_db.known_filenames()
-                    finally:
-                        known_db.close()
-                    only_prefixes = directory_photo_prefixes(dir_path) - known
-                    if not only_prefixes:
-                        self.log(
-                            f"\n⏭️  [{i}/{len(normalized_dirs)}] 无新增照片，跳过: "
-                            f"{dir_name} ({photo_count} 张)")
-                        result.skipped_dirs += 1
-                        result.dir_results.append({
-                            'dir': dir_name,
-                            'status': 'skipped',
-                            'photos': photo_count,
-                        })
-                        continue
-                    self.log(f"  ⚡ Only-new 增量: 待检 {len(only_prefixes)} 张")
+                    only_prefixes, videos = pending_media(dir_path, no_videos)
+                    run_photos = bool(only_prefixes)
+                else:
+                    photos, videos = media_keys(dir_path)
+                    run_photos = bool(photos)
+                    if no_videos:
+                        videos.clear()
+                if not run_photos and not videos:
+                    result.skipped_dirs += 1
+                    result.dir_results.append({
+                        "dir": dir_name, "status": "skipped", "photos": photo_count,
+                    })
+                    continue
 
-                # 创建回调
-                callbacks = ProcessingCallbacks(
-                    log=lambda msg, level="info": self.log(f"  {msg}"),
-                    progress=None,
-                )
-
-                # 创建处理器并执行
-                processor = PhotoProcessor(
-                    dir_path=dir_path,
-                    settings=self.settings,
-                    callbacks=callbacks,
-                    only_prefixes=only_prefixes,
-                )
-
-                proc_result = processor.process(
-                    organize_files=organize_files,
-                    cleanup_temp=cleanup_temp,
-                )
-
-                # V-cover 视频阶段（照片阶段已关闭 report.db，这里新开）：
-                # 封面行幂等——已有记录的视频自动跳过，重跑只处理新视频
-                if not no_videos:
+                stats = {}
+                if run_photos:
+                    callbacks = ProcessingCallbacks(
+                        log=lambda msg, level="info": self.log(f"  {msg}"), progress=None
+                    )
+                    processor = PhotoProcessor(
+                        dir_path=dir_path, settings=self.settings, callbacks=callbacks,
+                        only_prefixes=only_prefixes,
+                    )
+                    stats = processor.process(
+                        organize_files=organize_files, cleanup_temp=cleanup_temp
+                    ).stats
+                if videos:
                     self._run_video_stage(dir_path, organize_files)
+                if stats.get("failed"):
+                    raise RuntimeError(f"照片处理失败 {stats['failed']} 项")
 
                 dir_time = time.time() - dir_start
-                stats = proc_result.stats
                 
                 self.log(f"\n  ✅ 完成 ({dir_time:.1f}s): "
                          f"3★={stats.get('star_3', 0)} "
@@ -217,7 +203,7 @@ class BatchProcessor:
         adv_config = get_advanced_config()
         video_db = ReportDB(dir_path)
         try:
-            process_directory_videos(
+            video_stats = process_directory_videos(
                 dir_path=dir_path,
                 settings=self.settings,
                 config=adv_config,
@@ -230,6 +216,8 @@ class BatchProcessor:
             )
         finally:
             video_db.close()
+        if video_stats.failed:
+            raise RuntimeError(f"视频处理失败 {video_stats.failed} 项")
 
     def _save_batch_report(self, result: BatchResult):
         """保存批量处理汇总到根目录"""

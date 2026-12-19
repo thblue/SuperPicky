@@ -41,13 +41,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
-import sqlite3
 import sys
 import time
 from typing import Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.sqlite_utils import backup_database
 
 from constants import VIDEO_COVER_SUFFIX  # noqa: E402
 from core.sidecar_export import export_directory_sidecars  # noqa: E402
@@ -60,7 +60,7 @@ VALID_RATINGS = {-1, 0, 1, 2, 3}
 
 def backup_report_db(directory: str, tag: str) -> str:
     """
-    备份 report.db：先 TRUNCATE checkpoint 把 WAL 并入主库再复制。
+    使用 SQLite 备份包含 WAL 的一致快照。
 
     参数:
     directory (str): 照片目录（report.db 位于其 .superpicky/ 下）
@@ -69,21 +69,11 @@ def backup_report_db(directory: str, tag: str) -> str:
     返回:
     str: 备份文件完整路径
 
-    Back up report.db. A TRUNCATE checkpoint first folds committed WAL
-    transactions into the main file so the plain-copy backup is complete
-    even if the library was last written through WAL.
+    Create a consistent SQLite snapshot including committed WAL data.
     """
     db_path = os.path.join(directory, ".superpicky", "report.db")
-    try:
-        conn = sqlite3.connect(db_path)
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            conn.close()
-    except Exception as e:  # noqa: BLE001（checkpoint 失败仅降级为普通复制）
-        print(f"⚠️ WAL checkpoint 失败（备份可能缺最新事务）: {e}")
     bak = db_path + f".bak_{tag}_{time.strftime('%Y%m%d_%H%M%S')}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     return bak
 
 

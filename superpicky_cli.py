@@ -36,7 +36,8 @@ Examples:
 import argparse
 import sys
 import os
-from pathlib import Path
+from contextlib import contextmanager
+from typing import Iterator
 from types import SimpleNamespace
 from core.recursive_scanner import DEFAULT_SCAN_MAX_DEPTH
 from tools.i18n import t
@@ -139,6 +140,42 @@ def cmd_burst(args):
     return 0
 
 
+@contextmanager
+def _processing_config(lite: bool) -> Iterator:
+    """
+    临时屏蔽配置持久化，退出时恢复配置和全局瓦片开关，异常原样传播。
+    Yield temporary processing settings. Restore persistence and tile flags
+    even if a command fails, then propagate the original error.
+    """
+    from advanced_config import get_advanced_config
+    from config import config as app_config
+
+    adv_config = get_advanced_config()
+    snapshot = dict(adv_config.config)
+    suppressed = adv_config.suppress_save
+    ai = app_config.ai
+    tile_flags = ai.RESCUE_TILE_ENABLED, ai.FINE_TILE_ENABLED
+    try:
+        adv_config.suppress_save = True
+        if lite:
+            ai.RESCUE_TILE_ENABLED = ai.FINE_TILE_ENABLED = False
+        yield adv_config
+    finally:
+        if lite:
+            ai.RESCUE_TILE_ENABLED, ai.FINE_TILE_ENABLED = tile_flags
+        adv_config.config.clear()
+        adv_config.config.update(snapshot)
+        adv_config.suppress_save = suppressed
+
+
+def _apply_lite_limits(args, adv_config) -> None:
+    """覆盖解析后的参数。 / Apply lite limits after resolving CLI overrides."""
+    if getattr(args, "lite", False):
+        adv_config.config["rescue_scan_enabled"] = False
+        adv_config.config["video_max_frames"] = 8
+        print("⚡ Lite 生活照模式已关闭瓦片重扫与无鸟补救，视频抽帧上限 8")
+
+
 def cmd_process(args):
     """
     处理照片目录（配置保护壳 / config-protection wrapper）。
@@ -155,23 +192,14 @@ def cmd_process(args):
     config. Snapshot before the run, restore in finally, then re-record
     the processed directory on the clean config.
     """
-    from advanced_config import get_advanced_config
-
-    adv_config = get_advanced_config()
-    _config_snapshot = dict(adv_config.config)
-    adv_config.suppress_save = True
-    exit_code = 1
-    try:
+    with _processing_config(getattr(args, "lite", False)) as adv_config:
         exit_code = _cmd_process_impl(args, adv_config)
-    finally:
-        adv_config.suppress_save = False
-        adv_config.config.clear()
-        adv_config.config.update(_config_snapshot)
     # photo_processor 内的同名调用被 save 屏蔽、只改了内存且已被上面的
     # 快照恢复覆盖；这里在干净配置上重放一次，让 GUI「已处理目录清单」
     # 照常更新。Re-record on the restored config so the GUI's processed
     # list still updates (the in-process record was restored away).
-    adv_config.add_processed_directory(args.directory)
+    if exit_code == 0 and os.path.isfile(os.path.join(args.directory, ".superpicky", "report.db")):
+        adv_config.add_processed_directory(args.directory)
     return exit_code
 
 
@@ -192,39 +220,24 @@ def _cmd_process_impl(args, adv_config):
         adv_config.config["auto_cleanup_days"] = args.cleanup_days
     settings = resolve_processing_settings(args, adv_config)  # A 通道（ProcessingSettings）
 
-    # 生活照快速模式（--lite）：就地关闭三个重扫开关并降视频抽帧上限，
-    # 与上方 keep_temp_files 同款「仅改内存、不回写」手法。ai_model 每次
-    # 检测时读取 config.ai.* 与 rescue_scan_enabled，视频阶段读取
-    # video_max_frames，processor 运行前置位即可全链生效。
-    # Lite mode (--lite): flip the rescan switches and the video sampling
-    # cap in memory only (same pattern as keep_temp_files above). ai_model
-    # reads config.ai.* / rescue_scan_enabled at every detection and the
-    # video stage reads video_max_frames, so setting them here before the
-    # processor runs covers the whole chain.
-    if getattr(args, 'lite', False):
-        from config import config as app_config
-        app_config.ai.RESCUE_TILE_ENABLED = False         # 瓦片全图重扫（每张照片都跑）
-        app_config.ai.FINE_TILE_ENABLED = False           # 暗片触发的 640px 细瓦档
-        adv_config.config["rescue_scan_enabled"] = False  # 无鸟 1024px 补救重扫
-        adv_config.config["video_max_frames"] = 8         # 视频封面抽帧上限（默认 60）
+    _apply_lite_limits(args, adv_config)
 
-    # --only-new 照片级增量：report.db 已记录的前缀全部旁路，只检新增；
-    # 无新增直接收工（手机备份库持续新增时重跑同一目录不再整目录重检）
+    # 新视频不依赖新增照片。 / New videos do not require new photos.
+    from core.recursive_scanner import media_keys, pending_media
+
     only_prefixes = None
     if getattr(args, 'only_new', False):
-        from tools.report_db import ReportDB
-        from core.photo_processor import directory_photo_prefixes
-        _rdb = ReportDB(args.directory)
-        try:
-            _known = _rdb.known_filenames()
-        finally:
-            _rdb.close()
-        only_prefixes = directory_photo_prefixes(args.directory) - _known
-        print(f"⚡ Only-new 增量: 待检 {len(only_prefixes)} 张，"
-              f"已入库旁路 {len(_known)} 张")
-        if not only_prefixes:
-            print("✅ 无新增照片，无需处理")
-            return 0
+        only_prefixes, videos = pending_media(args.directory, args.no_videos)
+        run_photos = bool(only_prefixes)
+        print(f"⚡ 增量待检照片 {len(only_prefixes)}，视频 {len(videos)}")
+    else:
+        photos, videos = media_keys(args.directory)
+        run_photos = bool(photos)
+        if args.no_videos:
+            videos.clear()
+    if not run_photos and not videos:
+        print("无待处理的照片或视频")
+        return 0
 
     print(t("cli.target_dir", directory=args.directory))
     print(t("cli.sharpness", value=settings.sharpness_threshold))
@@ -248,31 +261,28 @@ def _cmd_process_impl(args, adv_config):
         print(f"  └─ 置信度阈值: {settings.birdid_confidence_threshold}%")
     print()
 
-    processor = CLIProcessor(
-        dir_path=args.directory,
-        verbose=not args.quiet,
-        settings=settings,
-        only_prefixes=only_prefixes
-    )
-
-    # 连拍检测/跨目录合并由 PhotoProcessor 内部处理。
-    stats = processor.process(
-        organize_files=args.organize,
-        cleanup_temp=not adv_config.keep_temp_files  # 保留则不清理
-    )
+    stats = {}
+    if run_photos:
+        processor = CLIProcessor(
+            dir_path=args.directory, verbose=not args.quiet, settings=settings,
+            only_prefixes=only_prefixes,
+        )
+        stats = processor.process(
+            organize_files=args.organize, cleanup_temp=not adv_config.keep_temp_files
+        )
 
     # V-cover 视频阶段：在照片阶段之后运行（照片阶段的 report.db 已关闭，
     # 这里新开连接）。封面帧入库 + 有鸟默认 2 星（不进 V2 配额池）+
     # 视频作为封面伴生文件一起归类；--no-videos 可整体跳过。
     # V-cover video stage, after the photo stage (its report.db is closed,
     # open a fresh one here). --no-videos skips it entirely.
-    if not args.no_videos:
+    if videos:
         from tools.report_db import ReportDB
         from core.video_stage import process_directory_videos
 
         video_db = ReportDB(args.directory)
         try:
-            process_directory_videos(
+            video_stats = process_directory_videos(
                 dir_path=args.directory,
                 settings=settings,
                 config=adv_config,
@@ -280,10 +290,16 @@ def _cmd_process_impl(args, adv_config):
                 organize_files=args.organize,
                 max_frames=adv_config.config.get("video_max_frames", 60),
                 yolo_threshold=adv_config.config.get("video_yolo_threshold", 0.5),
-                log=processor._log,
+                log=processor._log if run_photos else None,
             )
         finally:
             video_db.close()
+        if video_stats.failed:
+            print(f"视频处理失败 {video_stats.failed} 项，请核对日志")
+            return 1
+    if stats.get("failed"):
+        print(f"照片处理失败 {stats['failed']} 项，请核对日志")
+        return 1
 
     print("\n✅ 处理完成!")
     return 0
@@ -846,19 +862,9 @@ def cmd_batch(args):
     """递归批量处理子目录（配置保护壳，同 cmd_process：跑批期间屏蔽
     AdvancedConfig.save()——PhotoProcessor 开头的 add_processed_directory
     会 save() 整份配置，把 CLI 的内存覆盖持久化污染用户 GUI 配置）。"""
-    from advanced_config import get_advanced_config
-
-    adv_config = get_advanced_config()
-    _config_snapshot = dict(adv_config.config)
-    adv_config.suppress_save = True
     processed_dirs = []
-    exit_code = 1
-    try:
+    with _processing_config(getattr(args, "lite", False)) as adv_config:
         exit_code = _cmd_batch_impl(args, adv_config, processed_dirs)
-    finally:
-        adv_config.suppress_save = False
-        adv_config.config.clear()
-        adv_config.config.update(_config_snapshot)
     # 与 cmd_process 同款：在恢复后的干净配置上补记已处理目录，
     # GUI「已处理目录清单」照常更新
     for d in processed_dirs:
@@ -919,15 +925,7 @@ def _cmd_batch_impl(args, adv_config, processed_dirs):
         adv_config.config["keep_temp_files"] = True
     settings = resolve_processing_settings(args, adv_config)
 
-    # 生活照快速模式（--lite）：与 process 同款「仅改内存、不回写」手法，
-    # 关瓦片全图重扫/细瓦档/无鸟补救重扫，视频封面抽帧上限降为 8
-    if getattr(args, 'lite', False):
-        from config import config as app_config
-        app_config.ai.RESCUE_TILE_ENABLED = False
-        app_config.ai.FINE_TILE_ENABLED = False
-        adv_config.config["rescue_scan_enabled"] = False
-        adv_config.config["video_max_frames"] = 8
-        print("⚡ Lite 生活照模式: 瓦片重扫/无鸟补救重扫已关，视频抽帧上限 8")
+    _apply_lite_limits(args, adv_config)
 
     # 执行批量处理
     processor = BatchProcessor(
@@ -950,8 +948,11 @@ def _cmd_batch_impl(args, adv_config, processed_dirs):
         if d.get('status') == 'success':
             processed_dirs.append(os.path.join(args.directory, d['dir']))
 
+    if result.failed_dirs:
+        print(f"批量处理失败 {result.failed_dirs} 个目录，请核对日志")
+        return 1
     print("\n✅ 批量处理完成!")
-    return 0 if result.failed_dirs == 0 else 1
+    return 0
 
 
 def cmd_batch_reset(args):

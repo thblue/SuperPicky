@@ -50,6 +50,8 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from tools.sqlite_utils import backup_database
+
 from scripts_dev.backfill_species import find_raw, find_plain_image  # noqa: E402
 
 # photos 列 → ExifTool 标签。字段口径与
@@ -357,7 +359,7 @@ def main() -> int:
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
     bak = db_path + f".bak_EXIF回填_{stamp}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     print(f"📦 已备份: {os.path.basename(bak)}")
 
     conn = sqlite3.connect(db_path)

@@ -17,7 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constants import VIDEO_COVER_SUFFIX
-from scripts_dev.review_db import open_readonly
+from core.recursive_scanner import media_keys
+from tools.sqlite_utils import open_readonly
 
 
 def find_report_dbs(root: Path, errors: list[OSError]) -> list[Path]:
@@ -69,6 +70,47 @@ def query_covers(db_path: Path, species_filter: str | None = None) -> list[sqlit
         ).fetchall()
 
 
+def audit_inventory(db_path: Path) -> list[str]:
+    """
+    核对顶层视频和封面键，提示高星有鸟但完全缺框的封面。只报告，不覆盖人工编辑。
+    Compare top-level video keys with stored covers. Flag rated bird covers
+    lacking all detections without overwriting existing manual edits.
+    """
+    _, expected = media_keys(str(db_path.parent.parent))
+    with open_readonly(db_path) as conn:
+        stored = {
+            row[0]
+            for row in conn.execute(
+                "SELECT filename FROM photos WHERE filename GLOB ?",
+                ("*" + VIDEO_COVER_SUFFIX,),
+            )
+        }
+        missing = [
+            row[0]
+            for row in conn.execute(
+                "SELECT p.filename FROM photos p WHERE p.filename GLOB ? AND p.has_bird=1 "
+                "AND p.rating>=2 AND NOT EXISTS (SELECT 1 FROM bird_detections d "
+                "WHERE d.filename=p.filename) ORDER BY p.filename",
+                ("*" + VIDEO_COVER_SUFFIX,),
+            )
+        ]
+    return [f"缺封面记录 {name}" for name in sorted(expected - stored)] + [
+        f"有鸟封面无检测记录，需人工核对 {name}" for name in missing
+    ]
+
+
+def cover_birds(db_path: Path, species: str | None) -> list[sqlite3.Row]:
+    """按鸟序号列出封面有效框。 / List each live bird on a cover by its index."""
+    with open_readonly(db_path) as conn:
+        return conn.execute(
+            "SELECT p.filename, d.bird_index, d.is_selected, d.species_cn, "
+            "d.species_en, d.species_confidence FROM photos p JOIN bird_detections d USING(filename) "
+            "WHERE p.filename GLOB ? AND p.has_bird=1 AND COALESCE(d.deleted,0)=0 "
+            "AND instr(coalesce(d.species_cn,''),?)>0 ORDER BY p.filename,d.bird_index",
+            ("*" + VIDEO_COVER_SUFFIX, species or ""),
+        ).fetchall()
+
+
 def main() -> int:
     """
     输出各库和总计。成功返回 0，无库或部分读取失败返回 1，参数有误退出 2。
@@ -80,6 +122,12 @@ def main() -> int:
     parser.add_argument("root", type=Path, help="照片库或包含多个库的根目录")
     parser.add_argument("species", nargs="?", help="按中文种名包含匹配，同时显示明细")
     parser.add_argument("--details", action="store_true", help="列出有鸟封面明细")
+    parser.add_argument(
+        "--birds", action="store_true", help="逐框列出主鸟和次鸟，筛选作用于各框"
+    )
+    parser.add_argument(
+        "--check-files", action="store_true", help="按视频键核对封面入库及缺框情况"
+    )
     args = parser.parse_args()
     errors: list[OSError] = []
     dbs = find_report_dbs(args.root, errors)
@@ -89,11 +137,27 @@ def main() -> int:
         print("未找到 .superpicky/report.db", file=sys.stderr)
         return 1
 
-    total = total_bird = failed = 0
+    total = total_bird = failed = flagged = 0
     for db in dbs:
         try:
+            if args.check_files:
+                for issue in audit_inventory(db):
+                    print(f"[CHECK] {db.parent.parent} {issue}", file=sys.stderr)
+                    flagged += 1
+            if args.birds:
+                per_bird = cover_birds(db, args.species)
+                for bird in per_bird:
+                    role = "主鸟" if bird["is_selected"] else "次鸟"
+                    name = bird["species_cn"] or bird["species_en"] or "未定种"
+                    print(
+                        f"{db.parent.parent} {bird['filename']} #{bird['bird_index']} "
+                        f"{role} {name} conf={bird['species_confidence']}"
+                    )
+                total += len({b["filename"] for b in per_bird})
+                total_bird += len(per_bird)
+                continue
             rows = query_covers(db, args.species)
-        except sqlite3.Error as error:
+        except (sqlite3.Error, OSError) as error:
             print(f"[SKIP] {db}: {error}", file=sys.stderr)
             failed += 1
             continue
@@ -116,10 +180,15 @@ def main() -> int:
                     f"rating={row['rating']}  {row['current_path'] or ''}"
                 )
 
+    if args.birds:
+        print(
+            f"已读取 {len(dbs) - failed}/{len(dbs)} 个库，有匹配框的封面 {total}，匹配框 {total_bird}"
+        )
+        return int(bool(errors or failed or flagged))
     print(
         f"已读取 {len(dbs) - failed}/{len(dbs)} 个库，视频封面行合计 {total}，其中有鸟 {total_bird}"
     )
-    return int(bool(errors or failed))
+    return int(bool(errors or failed or flagged))
 
 
 if __name__ == "__main__":

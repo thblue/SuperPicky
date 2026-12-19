@@ -28,13 +28,14 @@ report.db 指标列。配合 rerate-v2 完成整批重新配额定星。
 import argparse
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.sqlite_utils import backup_database
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -224,7 +225,7 @@ def main() -> int:
 
     ts = time.strftime("%Y%m%d_%H%M%S")
     bak = db_path + f".bak_伽马重算_{ts}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     print(f"📦 已备份: {os.path.basename(bak)}")
     conn = sqlite3.connect(db_path)
     try:

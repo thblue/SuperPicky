@@ -19,6 +19,8 @@ from constants import (
     RATING_FOLDER_NAMES_EN,
     RAW_EXTENSIONS,
     VIDEO_EXTENSIONS,
+    VIDEO_COVER_SUFFIX,
+    is_transfer_or_net_image,
 )
 
 # 所有照片扩展名（小写）
@@ -75,6 +77,48 @@ def is_excluded(dirname: str) -> bool:
     return False
 
 
+def is_photo_input(filename: str) -> bool:
+    """统一过滤照片输入。 / Use identical file rules for scanning and processing."""
+    prefix, ext = os.path.splitext(filename)
+    return (
+        ext.lower() in _PHOTO_EXTENSIONS
+        and not filename.lower().startswith((".", "tmp_", "temp_"))
+        and not is_transfer_or_net_image(filename)
+        and not (ext.lower() in JPG_EXTENSIONS and prefix.endswith(VIDEO_COVER_SUFFIX))
+    )
+
+
+def media_keys(directory: str) -> Tuple[Set[str], Set[str]]:
+    """
+    返回单层照片和视频封面键，配对 RAW/JPEG 只计一次。目录错误向上传递。
+    Return distinct top-level photo and cover keys, counting pairs once.
+    Propagate scan errors rather than declaring an unreadable library empty.
+    """
+    photos, videos = set(), set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                continue
+            stem, ext = os.path.splitext(entry.name)
+            if is_photo_input(entry.name):
+                photos.add(stem)
+            elif ext.lower() in _VIDEO_EXTENSIONS:
+                videos.add(stem + VIDEO_COVER_SUFFIX)
+    return photos, videos
+
+
+def pending_media(directory: str, no_videos: bool) -> Tuple[Set[str], Set[str]]:
+    """独立计算两类新增键。 / Compute missing photo and video keys separately."""
+    from tools.report_db import ReportDB
+
+    photos, videos = media_keys(directory)
+    known = set()
+    if os.path.isfile(os.path.join(directory, ".superpicky", "report.db")):
+        with ReportDB(directory, read_only=True) as db:
+            known = db.known_filenames()
+    return photos - known, set() if no_videos else videos - known
+
+
 def _scan_directory_once(dir_path: str) -> Tuple[int, List[str], List[str]]:
     """
     单次扫描目录
@@ -100,7 +144,7 @@ def _scan_directory_once(dir_path: str) -> Tuple[int, List[str], List[str]]:
                     continue
                 if entry.is_file(follow_symlinks=False):
                     ext = os.path.splitext(entry.name)[1].lower()
-                    if ext in _PHOTO_EXTENSIONS:
+                    if is_photo_input(entry.name):
                         photo_count += 1
                     elif ext in _VIDEO_EXTENSIONS:
                         video_files.append(entry.path)

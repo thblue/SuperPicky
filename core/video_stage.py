@@ -485,8 +485,10 @@ def process_directory_videos(
             if report_db.get_photo(stem) is not None:
                 stats.skipped += 1
                 continue
-        except Exception:
-            pass
+        except Exception as error:
+            stats.failed += 1
+            log(f"封面状态读取失败 [{stem}]: {error}", "warning")
+            continue
 
         # 1. 封面帧生成 / Cover generation
         cover_path = generate_video_cover(
@@ -571,22 +573,23 @@ def process_directory_videos(
                     0, i18n.t("logs.caption_species", name=title))
             except Exception:
                 caption_lines.insert(0, f"鸟种：{title}")
-            stats.adopted += 1
         photo_row['caption'] = "\n".join(caption_lines)
         try:
-            report_db.insert_photo(photo_row)
-        except Exception as e:
+            # 同一事务避免主行成功而检测框丢失，下次增量可安全重试。
+            # Commit the cover and its boxes together so a failed insert stays retryable.
+            with report_db.atomic():
+                if report_db.get_photo(stem) is not None:
+                    stats.skipped += 1
+                    continue
+                report_db.insert_photo(photo_row)
+                if det_rows:
+                    report_db.insert_detections_batch(det_rows)
+        except Exception as error:
             stats.failed += 1
-            log(f"  ⚠️ 封面入库失败 / cover DB insert failed [{stem}]: {e}",
-                "warning")
+            log(f"封面与检测框入库失败 [{stem}]: {error}", "warning")
             continue
-
-        # 5. bird_detections 行 / Detection rows
-        if det_rows:
-            try:
-                report_db.insert_detections_batch(det_rows)
-            except Exception as e:
-                log(f"  ⚠️ 封面检测行入库失败 [{stem}]: {e}", "warning")
+        if adopted:
+            stats.adopted += 1
 
         # 统计与日志 / Stats + log line
         if not found_bird:
@@ -615,8 +618,9 @@ def process_directory_videos(
     try:
         from core.sidecar_export import export_directory_sidecars
         stats.sidecars = export_directory_sidecars(
-            report_db, dir_path, log=lambda m, *a, **k: log(m, "info"))
+            report_db, dir_path, log=lambda m, *a, **k: log(m, "info"), strict=True)
     except Exception as e:
+        stats.failed += 1
         log(f"  ⚠️ 封面 sidecar 导出失败 / cover sidecar export failed: {e}",
             "warning")
 

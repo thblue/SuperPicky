@@ -25,13 +25,14 @@
 
 import argparse
 import os
-import shutil
 import sqlite3
 import sys
 import time
 from typing import Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tools.sqlite_utils import backup_database
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -200,7 +201,7 @@ def main() -> int:
         return 0
 
     bak = db_path + f".bak_无鸟救回_{time.strftime('%Y%m%d_%H%M%S')}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     print(f"📦 已备份: {os.path.basename(bak)}")
 
     conn = sqlite3.connect(db_path)

@@ -184,6 +184,28 @@ class TestProcessDirectoryVideos:
         finally:
             check.close()
 
+    def test_retry_failed_detection_write(self, tmp_path, monkeypatch):
+        """检测写入失败时主行回滚，下一次可重试。 / Retry after a failed detection write."""
+        import core.video_stage as vs
+
+        _make_video(tmp_path, "test.mp4")
+        monkeypatch.setattr(vs, "generate_video_cover", _fake_generate_cover)
+        monkeypatch.setattr("core.ai_model.detect_and_draw_birds", _fake_detect(True, 0.82))
+        rows = [{"filename": "test_vcover", "bird_index": 0, "is_selected": 1}]
+        monkeypatch.setattr(vs, "_identify_cover", lambda *args: (None, rows, None))
+        with monkeypatch.context() as patch:
+            def fail(*args):
+                """模拟写入失败。 / Simulate a failed write."""
+                raise sqlite3.OperationalError("full")
+
+            patch.setattr(ReportDB, "insert_detections_batch", fail)
+            for stats, db in self._run(tmp_path, organize=False):
+                assert stats.failed == 1
+                assert not db.execute("SELECT * FROM photos").fetchall()
+        for stats, db in self._run(tmp_path, organize=False):
+            assert stats.failed == stats.skipped == 0
+            assert len(db.execute("SELECT * FROM bird_detections").fetchall()) == 1
+
     def test_bird_video_full_flow(self, tmp_path, monkeypatch):
         """有鸟视频：2星入库 + 定种 + 封面/视频一起归入 {鸟种}/2星_良好 + sidecar。"""
         import core.video_stage as vs

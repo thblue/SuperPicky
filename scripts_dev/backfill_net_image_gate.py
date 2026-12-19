@@ -57,6 +57,8 @@ from typing import Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tools.sqlite_utils import backup_database
+
 from constants import is_non_camera_original_exif, VIDEO_COVER_SUFFIX  # noqa: E402
 from spb_rename_species import _NO_BIRD_FIELDS  # noqa: E402
 from tools.exiftool_manager import get_exiftool_manager  # noqa: E402
@@ -255,11 +257,7 @@ def clean_library(photo_dir: str, execute: bool,
     stamp = time.strftime('%Y%m%d-%H%M%S')
     db_path = os.path.join(photo_dir, '.superpicky', 'report.db')
     bak_path = f"{db_path}.bak-netgate-{stamp}"
-    src = sqlite3.connect(db_path)
-    dst = sqlite3.connect(bak_path)
-    src.backup(dst)
-    dst.close()
-    src.close()
+    backup_database(db_path, bak_path)
     print(f"  💾 已备份 report.db → {os.path.basename(bak_path)}")
 
     db = ReportDB(photo_dir)

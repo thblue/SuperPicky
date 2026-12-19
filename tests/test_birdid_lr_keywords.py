@@ -8,6 +8,7 @@ logic plus a real-exiftool end-to-end roundtrip (Chinese values,
 idempotency, preservation of user keywords).
 """
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -42,10 +43,10 @@ def _exiftool_read_subject(path: str):
 
 
 @pytest.mark.skipif(
-    subprocess.run(["which", "exiftool"], capture_output=True).returncode != 0,
+    shutil.which("exiftool") is None,
     reason="exiftool not on PATH",
 )
-def test_keywords_end_to_end_merge_and_idempotent():
+def test_keywords_end_to_end_merge_and_idempotent(monkeypatch):
     """
     端到端:临时 JPG 预置用户关键字 → manager 写鸟名关键字 → 读回含两者;
     重复写第二次不产生重复(幂等)。
@@ -66,6 +67,9 @@ def test_keywords_end_to_end_merge_and_idempotent():
         )
 
         mgr = get_exiftool_manager()
+        # 只对临时样片启用内嵌写入，不依赖也不修改用户配置。
+        # Exercise embedded writes on the fixture without changing user settings.
+        monkeypatch.setattr(mgr, "_get_metadata_write_mode", lambda: "embedded")
         for _ in range(2):  # 第二次验证幂等 / second pass proves idempotency
             stats = mgr.batch_set_metadata([{"file": jpg, "keywords": ["白胸鸲鹟"]}])
             assert stats["failed"] == 0

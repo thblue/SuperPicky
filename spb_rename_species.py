@@ -52,8 +52,9 @@ import contextlib
 import functools
 import json
 import os
+import sqlite3
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Set
 
 # 允许直接 `python spb_rename_species.py` 运行（仓库根即 CWD）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -111,7 +112,7 @@ def _lookup_class_id(sci: Optional[str], en: Optional[str]) -> \
             mgr = BirdDatabaseManager()
         return mgr.get_class_id_by_scientific_name(
             sci or "", english_name=en or "")
-    except Exception:  # noqa: BLE001（名录库不可用时静默降级）
+    except Exception:  # noqa: BLE001  # （名录库不可用时静默降级）
         return None
 
 
@@ -131,7 +132,7 @@ def _strip_ext(name: str) -> str:
     return os.path.splitext(os.path.basename(name.strip()))[0]
 
 
-def _open_db(root: str) -> Optional[ReportDB]:
+def _open_db(root: str, *, read_only: bool) -> Optional[ReportDB]:
     """
     打开照片库的 report.db；库不存在时返回 None。
 
@@ -144,65 +145,44 @@ def _open_db(root: str) -> Optional[ReportDB]:
     if not os.path.isfile(os.path.join(root, '.superpicky', 'report.db')):
         _log(f"⚠️ 跳过（无 report.db）: {root}")
         return None
-    return ReportDB(root)
+    return ReportDB(root, read_only=read_only)
 
 
-def _species_match_conditions(cn: Optional[str], en: Optional[str],
-                              sci: Optional[str]) -> Tuple[List[str], List]:
+def _matching_mains(directory: str, names: Set[str], other_mains: Optional[Set[str]] = None):
     """
-    构造鸟种名任一命中（中/英/学名 OR）的 SQL 条件（与 report_db 的
-    rename/soft_delete_species_everywhere 完全同款匹配语义）。
-
-    参数:
-    cn / en / sci (Optional[str]): 鸟种名（至少一个非空）
-
-    返回:
-    Tuple[List[str], List]: (条件片段列表, 参数列表)；全空时均为空
+    枚举主鸟列表命中的文件与 JSON，供预演和执行共用。读取失败时中止。
+    Yield matching sidecar paths and payloads for preview and apply.
+    Propagate unreadable or invalid JSON instead of silently undercounting.
     """
-    conds, params = [], []
-    for col, val in (("species_cn", cn), ("species_en", en),
-                     ("scientific_name", sci)):
-        if isinstance(val, str) and val.strip():
-            conds.append(f"{col} = ?")
-            params.append(val.strip())
-    return conds, params
+    from core.sidecar_export import _main_entry_matches
+
+    meta = os.path.join(directory, ".superpicky", "meta")
+    if not os.path.isdir(meta):
+        return
+    for filename in sorted(os.listdir(meta)):
+        if not filename.endswith(".json"):
+            continue
+        path = os.path.join(meta, filename)
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError(f"无效的 sidecar / Invalid sidecar: {path}")
+        main = payload.get("main_species") or []
+        if not isinstance(main, list):
+            raise ValueError(f"主鸟列表无效 / Invalid main_species: {path}")
+        if other_mains is not None and any(not _main_entry_matches(m, names) for m in main):
+            other_mains.add(os.path.splitext(filename)[0])
+        if any(_main_entry_matches(m, names) for m in main):
+            yield path, payload
 
 
-def _preview_species_scope(db: ReportDB, cn: Optional[str],
-                           en: Optional[str], sci: Optional[str]) -> dict:
-    """
-    dry-run 预览：统计整种操作将影响的检测框、照片与将归一无鸟的照片。
-
-    参数:
-    db (ReportDB): 已打开的库
-    cn / en / sci (Optional[str]): 旧鸟种名
-
-    返回:
-    dict: {'detections', 'photos', 'to_no_bird'} 计数
-    """
-    conds, params = _species_match_conditions(cn, en, sci)
-    if not conds:
-        return {"detections": 0, "photos": 0, "to_no_bird": 0}
-    where = "WHERE deleted = 0 AND (" + " OR ".join(conds) + ")"
-    rows = db._conn.execute(
-        f"SELECT DISTINCT filename FROM bird_detections {where}",
-        params).fetchall()
-    filenames = [r[0] for r in rows]
-    det_count = db._conn.execute(
-        f"SELECT COUNT(*) FROM bird_detections {where}", params).fetchone()[0]
-    no_bird = 0
-    for name in filenames:
-        live = db._conn.execute(
-            "SELECT COUNT(*) FROM bird_detections "
-            "WHERE filename = ? AND deleted = 0", (name,)).fetchone()[0]
-        species_live = db._conn.execute(
-            f"SELECT COUNT(*) FROM bird_detections "
-            f"WHERE filename = ? AND deleted = 0 AND ({' OR '.join(conds)})",
-            [name] + params).fetchone()[0]
-        if live == species_live:
-            no_bird += 1
-    return {"detections": det_count, "photos": len(filenames),
-            "to_no_bird": no_bird}
+def _main_scope(root: str, *values: Optional[str]) -> Tuple[Set[str], Set[str]]:
+    """区分命中和仍有其他主鸟的照片。 / Track matching files and remaining main birds."""
+    names = {v.strip() for v in values if v and v.strip()}
+    others: Set[str] = set()
+    hits = {os.path.splitext(os.path.basename(p))[0]
+            for p, _ in _matching_mains(root, names, others)}
+    return hits, others
 
 
 def _sweep_main_species(directory: str, old_cn: Optional[str],
@@ -245,19 +225,8 @@ def _sweep_main_species(directory: str, old_cn: Optional[str],
     import datetime
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     touched = 0
-    for json_name in sorted(os.listdir(meta_dir)):
-        if not json_name.endswith(".json"):
-            continue
-        path = os.path.join(meta_dir, json_name)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        except (OSError, ValueError):
-            continue
-        main = payload.get("main_species") if isinstance(payload, dict) else None
-        if not isinstance(main, list) or not any(
-                _main_entry_matches(m, names) for m in main):
-            continue
+    for path, payload in _matching_mains(directory, names):
+        main = payload["main_species"]
         new_main, changed = [], False
         for entry in main:
             if not _main_entry_matches(entry, names):
@@ -285,11 +254,8 @@ def _sweep_main_species(directory: str, old_cn: Optional[str],
             "new": None if wiping else {"cn": new_cn, "en": new_en,
                                         "scientific": new_sci},
         })
-        try:
-            _atomic_write_json(path, payload)
-            touched += 1
-        except OSError as e:
-            _log(f"  ⚠️ main_species 扫尾写入失败 {json_name}: {e}")
+        _atomic_write_json(path, payload)
+        touched += 1
     return touched
 
 
@@ -316,8 +282,12 @@ def _remove_previews(directory: str, rel_paths: List[Optional[str]]) -> int:
         if not norm.startswith(cache_root + os.sep):
             continue
         abs_path = os.path.join(directory, norm)
+        # 跳过重定向到库外或原片目录的链接。 / Skip redirected cache paths.
+        expected = os.path.join(os.path.realpath(directory), norm)
+        if os.path.normcase(os.path.realpath(abs_path)) != os.path.normcase(expected):
+            continue
         try:
-            if os.path.exists(abs_path):
+            if os.path.isfile(abs_path):
                 os.remove(abs_path)
                 removed += 1
         except OSError as e:
@@ -335,7 +305,7 @@ def _recall_threshold() -> float:
     try:
         from advanced_config import get_advanced_config
         return float(get_advanced_config().recall_species_threshold)
-    except Exception:  # noqa: BLE001（独立运行环境无 GUI 配置时兜底）
+    except Exception:  # noqa: BLE001  # （独立运行环境无 GUI 配置时兜底）
         return 35.0
 
 
@@ -357,7 +327,7 @@ def _finalize(db: ReportDB, directory: str) -> int:
     from core.sidecar_export import export_directory_sidecars
     run_species_recall(db, species_threshold=_recall_threshold(),
                        log=_log)
-    return export_directory_sidecars(db, directory, log=lambda *_: None)
+    return export_directory_sidecars(db, directory, log=_log, strict=True)
 
 
 def _sidecars_written(result: dict, count: int) -> dict:
@@ -409,7 +379,12 @@ def cmd_photo_rename(db: ReportDB, root: str, filename: str,
     # 站点按（中文名, 学名）分组时留下「中英名与学名打架」的键分裂。
     # 原判据只在「没有任何框命中旧名」时才回退主框，命中行存在时
     # 主框反而被跳过（2026-10 奥森黄眉柳莺 5 张分裂的成因）。
-    selected = next((d for d in detections if d.get("is_selected")), None)
+    selected_rows = [d for d in detections if d.get("is_selected")]
+    # 多主鸟没有唯一的强制覆盖对象。只改旧名命中的框。
+    # With multiple main birds only rename matching boxes, never an arbitrary first one.
+    selected = selected_rows[0] if len(selected_rows) == 1 else None
+    if len(selected_rows) > 1 and not any(d in targets for d in selected_rows):
+        return {"status": "error", "reason": "多主鸟无法唯一定位，请在多鸟编辑器中逐框修改"}
     if selected and all(d.get("bird_index") != selected.get("bird_index")
                         for d in targets):
         targets.append(selected)
@@ -422,17 +397,18 @@ def cmd_photo_rename(db: ReportDB, root: str, filename: str,
     if not apply:
         return result
 
-    db.update_photo(filename, {
-        "bird_species_cn": new_cn or None,
-        "bird_species_en": new_en or None,
-    })
     class_id = _lookup_class_id(new_sci, new_en)
-    for det in targets:
-        db.update_detection_species(filename, det["bird_index"],
-                                    new_cn, new_en, new_sci,
-                                    class_id=class_id)
+    with db.atomic():
+        db.update_photo(filename, {
+            "bird_species_cn": new_cn or None,
+            "bird_species_en": new_en or None,
+        })
+        for det in targets:
+            db.update_detection_species(filename, det["bird_index"],
+                                        new_cn, new_en, new_sci,
+                                        class_id=class_id)
     rename_species_in_sidecar(
-        root, filename,
+        root, filename, strict=True,
         new_cn=new_cn, new_en=new_en, new_sci=new_sci,
         old_cn=old_cn or None, old_en=old_en or None,
         class_id=class_id)
@@ -444,10 +420,10 @@ def cmd_photo_rename(db: ReportDB, root: str, filename: str,
         if (sel_cn and sel_cn != (old_cn or None)) or \
            (sel_en and sel_en != (old_en or None)):
             rename_species_in_sidecar(
-                root, filename,
+                root, filename, strict=True,
                 new_cn=new_cn, new_en=new_en, new_sci=new_sci,
                 old_cn=sel_cn, old_en=sel_en,
-                class_id=class_id)
+                class_id=class_id, bird_index=selected["bird_index"])
     return _sidecars_written(result, _finalize(db, root))
 
 
@@ -476,11 +452,11 @@ def cmd_photo_wipe(db: ReportDB, root: str, filename: str,
     if not apply:
         return result
 
-    if live:
-        db.soft_delete_detections(filename, [d["bird_index"] for d in live])
-    if photo.get("has_bird"):
-        db.update_photo(filename, dict(_NO_BIRD_FIELDS,
-                                       temp_jpeg_path=None))
+    with db.atomic():
+        if live:
+            db.soft_delete_detections(filename, [d["bird_index"] for d in live])
+        if photo.get("has_bird"):
+            db.update_photo(filename, dict(_NO_BIRD_FIELDS, temp_jpeg_path=None))
     previews = _remove_previews(root, [photo.get("temp_jpeg_path")])
     result["previews_removed"] = previews
     # 无鸟照片的 sidecar JSON 由导出幂等删除
@@ -509,24 +485,27 @@ def cmd_species_rename(db: ReportDB, root: str, old_cn: Optional[str],
     result = {"status": "ok", "op": "species-rename", "root": root,
               "old": {"cn": old_cn, "en": old_en, "sci": old_sci},
               "new": {"cn": new_cn, "en": new_en, "sci": new_sci}}
+    old = (old_cn, old_en, old_sci)
+    main_hits, _ = _main_scope(root, *old)
     if not apply:
-        scope = _preview_species_scope(db, old_cn, old_en, old_sci)
-        result.update({"detections": scope["detections"],
-                       "photos": scope["photos"]})
+        scope = db.species_scope(*old)
+        result.update(detections=len(scope.boxes), photos=len(set(scope.files) | main_hits))
         return result
 
-    files, det_count = db.rename_species_everywhere(
-        old_cn, old_en, old_sci, new_cn, new_en, new_sci)
+    class_id = _lookup_class_id(new_sci, new_en)
+    scope = db.change_species(old, (new_cn, new_en, new_sci), class_id=class_id)
+    files = scope.files
+    det_count = len(scope.boxes)
     for name in files:
         rename_species_in_sidecar(
-            root, name,
+            root, name, strict=True,
             new_cn=new_cn, new_en=new_en, new_sci=new_sci,
-            old_cn=old_cn, old_en=old_en, old_sci=old_sci)
+            old_cn=old_cn, old_en=old_en, old_sci=old_sci, class_id=class_id)
     # 全库扫尾：main_species 里命中旧名但 DB 无同名检测框的照片（人工
     # 主鸟与 AI 框物种不一致）不在 files 里，逐文件同步碰不到
     swept = _sweep_main_species(root, old_cn, old_en, old_sci,
                                 new_cn, new_en, new_sci)
-    result.update({"photos": len(files), "changed_detections": det_count,
+    result.update({"photos": len(set(files) | main_hits), "changed_detections": det_count,
                    "mainspecies_swept": swept})
     return _sidecars_written(result, _finalize(db, root))
 
@@ -551,51 +530,62 @@ def cmd_species_wipe(db: ReportDB, root: str, old_cn: Optional[str],
 
     result = {"status": "ok", "op": "species-wipe", "root": root,
               "old": {"cn": old_cn, "en": old_en, "sci": old_sci}}
+    old = (old_cn, old_en, old_sci)
+    main_hits, others = _main_scope(root, *old)
     if not apply:
-        result.update(_preview_species_scope(db, old_cn, old_en, old_sci))
+        scope = db.species_scope(*old, other_mains=others)
+        result.update(detections=len(scope.boxes), photos=len(set(scope.files) | main_hits),
+                      to_no_bird=len(scope.last_boxes))
         return result
 
-    files, det_count = db.soft_delete_species_everywhere(
-        old_cn, old_en, old_sci)
-    # 无余鸟照片归一：该照片存活框已被删光且仍有鸟标记 → 无鸟态
-    conds, params = _species_match_conditions(old_cn, old_en, old_sci)
-    live_cond = ("SELECT 1 FROM bird_detections d WHERE d.filename = "
-                 "photos.filename AND d.deleted = 0")
-    no_bird_rows = db._conn.execute(
-        f"SELECT filename, temp_jpeg_path FROM photos WHERE has_bird = 1 "
-        f"AND filename IN (SELECT DISTINCT filename FROM bird_detections "
-        f"WHERE deleted = 0 AND ({' OR '.join(conds)})) "
-        f"AND NOT EXISTS ({live_cond})", params).fetchall()
-    for row in no_bird_rows:
-        db.update_photo(row[0], dict(_NO_BIRD_FIELDS, temp_jpeg_path=None))
-    previews = _remove_previews(root, [r[1] for r in no_bird_rows])
+    scope = db.change_species(
+        old, no_bird_fields=dict(_NO_BIRD_FIELDS, temp_jpeg_path=None), other_mains=others
+    )
+    files = scope.files
+    det_count = len(scope.boxes)
+    previews = _remove_previews(root, list(scope.last_boxes.values()))
     for name in files:
         mark_species_deleted_in_sidecar(
-            root, name, species_cn=old_cn, species_en=old_en,
+            root, name, strict=True, species_cn=old_cn, species_en=old_en,
             scientific_name=old_sci)
     # 全库扫尾：main_species 里命中旧名但 DB 无同名检测框的照片，移除
     # 其孤悬条目（同 rename 场景，见 _sweep_main_species）
     swept = _sweep_main_species(root, old_cn, old_en, old_sci)
-    result.update({"photos": len(files), "soft_deleted": det_count,
-                   "to_no_bird": len(no_bird_rows),
+    result.update({"photos": len(set(files) | main_hits), "soft_deleted": det_count,
+                   "to_no_bird": len(scope.last_boxes),
                    "previews_removed": previews,
                    "mainspecies_swept": swept})
     return _sidecars_written(result, _finalize(db, root))
 
 
-def _require_db(root: str) -> Tuple[Optional[ReportDB], Optional[dict]]:
+def _run_command(args: argparse.Namespace) -> dict:
     """
-    打开库并把失败包装为结果字典（main 里统一走 JSON/退出码）。
-
-    返回:
-    Tuple[Optional[ReportDB], Optional[dict]]: (库, 错误结果)；成功时
-    错误侧为 None
+    默认只读预演，只有明确执行时才初始化写连接，异常退出也关闭数据库。
+    Dispatch with a read-only preview by default and close on every exit.
+    Return the command result or a structured validation error.
     """
-    db = _open_db(root)
+    if args.op == "species" and not any(
+        v and v.strip() for v in (args.old_cn, args.old_en, args.old_sci)
+    ):
+        return {"status": "error", "reason": "需要 --old-cn/--old-en/--old-sci 之一"}
+    if args.wipe and any((args.to_cn, args.to_en, args.to_sci)):
+        return {"status": "error", "reason": "不能同时改种与清除识别"}
+    if not args.wipe and not any(v and v.strip() for v in (args.to_cn, args.to_en)):
+        return {"status": "error", "reason": "需要 --to-cn/--to-en 或 --wipe"}
+    db = _open_db(args.root, read_only=not args.apply)
     if db is None:
-        return None, {"status": "error",
-                      "reason": f"目录无 .superpicky/report.db: {root}"}
-    return db, None
+        return {"status": "error", "reason": f"目录无 .superpicky/report.db: {args.root}"}
+    with db:
+        if args.op == "photo":
+            filename = _strip_ext(args.filename)
+            if args.wipe:
+                return cmd_photo_wipe(db, args.root, filename, args.apply)
+            return cmd_photo_rename(db, args.root, filename, args.to_cn, args.to_en,
+                                    args.to_sci, args.apply)
+        if args.wipe:
+            return cmd_species_wipe(db, args.root, args.old_cn, args.old_en, args.old_sci, args.apply)
+        return cmd_species_rename(db, args.root, args.old_cn, args.old_en, args.old_sci,
+                                  args.to_cn, args.to_en, args.to_sci, args.apply)
 
 
 def main() -> int:
@@ -605,9 +595,9 @@ def main() -> int:
     # 全局开关走 parent parser，子命令前后都能识别
     # Global flags via a parent parser so they parse in any position.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--apply", action="store_true",
+    common.add_argument("--apply", action="store_true", default=argparse.SUPPRESS,
                         help="真正执行（默认 dry-run 只统计）")
-    common.add_argument("--json", action="store_true",
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="结果 JSON 走 stdout（日志转 stderr）")
     parser.add_argument("--apply", action="store_true",
                         help="真正执行（默认 dry-run 只统计）")
@@ -639,45 +629,11 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    result: dict
-    if args.op == "photo":
-        filename = _strip_ext(args.filename)
-        db, err = _require_db(args.root)
-        if err:
-            result = err
-        elif args.wipe:
-            result = cmd_photo_wipe(db, args.root, filename, args.apply)
-        elif args.to_cn or args.to_en:
-            result = cmd_photo_rename(
-                db, args.root, filename, args.to_cn, args.to_en,
-                args.to_sci, args.apply)
-        else:
-            result = {"status": "error",
-                      "reason": "需要 --to-cn/--to-en 或 --wipe"}
-        if db:
-            db.close()
-    else:
-        old_names = [args.old_cn, args.old_en, args.old_sci]
-        if not any(isinstance(v, str) and v.strip() for v in old_names):
-            result = {"status": "error",
-                      "reason": "需要 --old-cn/--old-en/--old-sci 之一"}
-        else:
-            db, err = _require_db(args.root)
-            if err:
-                result = err
-            elif args.wipe:
-                result = cmd_species_wipe(
-                    db, args.root, args.old_cn, args.old_en, args.old_sci,
-                    args.apply)
-            elif args.to_cn or args.to_en:
-                result = cmd_species_rename(
-                    db, args.root, args.old_cn, args.old_en, args.old_sci,
-                    args.to_cn, args.to_en, args.to_sci, args.apply)
-            else:
-                result = {"status": "error",
-                          "reason": "需要 --to-cn/--to-en 或 --wipe"}
-            if db:
-                db.close()
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = _run_command(args)
+    except (sqlite3.Error, OSError, ValueError) as error:
+        result = {"status": "error", "reason": str(error)}
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False))

@@ -14,7 +14,7 @@ import pytest
 
 from scripts_dev import spb_audit_video_species as audit
 from scripts_dev import spb_check_suspects as probe
-from scripts_dev.review_db import open_readonly
+from tools.sqlite_utils import open_readonly
 from tools.report_db import ReportDB
 
 
@@ -199,3 +199,136 @@ def test_enhancement_bounds(width: int, expected: int) -> None:
     """检查放大分界与尺寸上限。 / Check scaling thresholds and the size limit."""
     crop = np.zeros((12, width, 3), dtype=np.uint8)
     assert probe.enhance_crop(crop).shape[1] == expected
+
+
+def test_scope_and_crops(
+    library: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """主鸟和次鸟独立可复核，稀有与分布规则允许交集。 / Review each box and both rules."""
+    with ReportDB(str(library)) as db, db._conn:
+        db._conn.execute("UPDATE bird_detections SET deleted=NULL WHERE bird_index=1")
+    monkeypatch.setattr(probe, "load_class_ids", lambda names: {"次鸟": [3]})
+    monkeypatch.setattr(probe, "geo_presence_country", lambda ids, country: False)
+    both = probe.find_suspects(str(library), 2, None)
+    target = next(r for r in both if r["bird_species_cn"] == "次鸟")
+    assert target["bird_index"] == 1 and target["birdid_confidence"] == 50
+    assert target["_rules"] == ["geo", "rare"]
+    rare = probe.find_suspects(str(library), 2, None, rules={"rare"})
+    assert any(r["bird_species_cn"] == "次鸟" for r in rare)
+    assert not any(r["bird_species_cn"] == "已删除" for r in rare)
+    crops = probe.generate_crops(
+        [target], str(library), str(tmp_path / "out"), sys.executable
+    )
+    assert len(crops) == 1
+    image = cv2.imdecode(np.fromfile(crops[0], np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape[:2] == (22, 20)
+    assert not probe.generate_crops(
+        [{"file": "小鸟", "bird_index": 0}],
+        str(library),
+        str(tmp_path / "missing"),
+        sys.executable,
+    )
+
+
+def test_legacy_coordinates(tmp_path: Path) -> None:
+    """验证 1024 候选确实覆盖主体。 / Assert the legacy crop contains the subject."""
+    image = np.zeros((1366, 2048, 3), np.uint8)
+    image[600:720, 1000:1120] = 255
+    paths = probe._review_views(image, (500, 300, 60, 60), tmp_path / "图.jpg", True)
+    assert len(paths) == 3
+    assert cv2.imdecode(np.fromfile(paths[0], np.uint8), 1).max() < 50
+    assert cv2.imdecode(np.fromfile(paths[1], np.uint8), 1).max() > 200
+    assert Path(paths[2]).is_file()
+
+
+def test_multi_primary_names(library: Path) -> None:
+    """不同主鸟不互相冲突，缺学名仍查中英差异。 / Audit multiple mains and absent Latin names."""
+    from scripts_dev.spb_scan_key_splits import audit as check
+
+    maps = (
+        {"主鸟": "a", "次鸟": "b"},
+        {"A": "a", "B": "b"},
+        {"a": "主鸟", "b": "次鸟"},
+    )
+    with ReportDB(str(library)) as db:
+        db.update_photo("小鸟", {"bird_species_cn": "主鸟", "bird_species_en": "A"})
+        db.update_detection_selection("小鸟", [1, 2])
+        db.update_detection_species("小鸟", 1, "次鸟", "B", "b")
+        db.update_detection_species("小鸟", 2, "主鸟", "A", "a")
+        result = check(library, *maps)
+        assert result.consistent == 1 and not result.conflicts and result.unknown
+        db.update_detection_species("小鸟", 1, "次鸟", "A", None)
+        assert len(check(library, *maps).conflicts) == 1
+        db.soft_delete_detections("小鸟", [1])
+        assert not check(library, *maps).conflicts
+
+
+def test_video_birds(library: Path) -> None:
+    """仅命中次鸟时也能列出。 / Include secondary species in cover searches."""
+    with ReportDB(str(library)) as db:
+        db.insert_detections_batch(
+            [
+                {
+                    "filename": "片段_vcover",
+                    "bird_index": 0,
+                    "species_cn": "普通䴓",
+                    "is_selected": 1,
+                },
+                {"filename": "片段_vcover", "bird_index": 1, "species_cn": "次鸟"},
+                {
+                    "filename": "片段_vcover",
+                    "bird_index": 2,
+                    "species_cn": "次鸟",
+                    "deleted": 1,
+                },
+            ]
+        )
+    db_path = library / ".superpicky/report.db"
+    assert [r["bird_index"] for r in audit.cover_birds(db_path, "次鸟")] == [1]
+    (library / "新增.mov").touch()
+    issues = audit.audit_inventory(db_path)
+    assert any("新增_vcover" in issue for issue in issues)
+    assert not any("片段_vcover" in issue for issue in issues)
+
+
+def test_unnamed_main(tmp_path: Path) -> None:
+    """多主框不能共用一个种名。 / Do not copy one photo label to several mains."""
+    with ReportDB(str(tmp_path)) as db:
+        db.insert_photo(
+            dict(
+                filename="混群", has_bird=1, bird_species_cn="甲", birdid_confidence=95
+            )
+        )
+        db.insert_detections_batch(
+            [dict(filename="混群", bird_index=i, is_selected=1) for i in (1, 2)]
+        )
+        rows = probe.find_suspects(str(tmp_path), 1, None, rules={"unknown"})
+        assert {row["bird_index"] for row in rows} == {1, 2}
+        assert all(row["birdid_confidence"] is None for row in rows)
+        db.soft_delete_detections("混群", [2])
+        assert probe.collect_rows(str(tmp_path))[0]["bird_species_cn"] == "甲"
+
+
+def test_report_counts(
+    library: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """统计规则交集和无法定位的照片。 / Count overlapping rules and unlocated photos."""
+    out = tmp_path / "统计"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "probe",
+            str(library),
+            "--out",
+            str(out),
+            "--rules",
+            "rare,low,unknown",
+            "--no-crops",
+        ],
+    )
+    assert probe.main() == 0
+    with open(next(out.rglob("report.md")), "r", encoding="utf-8") as report:
+        text = report.read()
+    assert "命中 3 条，少见种 2，低置信 1，未定种 1" in text
+    assert "未定_vcover 无框" in text and text.count("小鸟 #1") == 1

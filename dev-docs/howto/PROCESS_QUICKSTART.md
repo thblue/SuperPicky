@@ -1,13 +1,13 @@
 # 新目录处理速查 / New Directory Quickstart
 
 > 目标：拿到一个新拍的鸟片目录，**一条命令跑完「检测 → 评分 → 定星 → 识鸟 → 产出浏览库」**，不用再翻代码。
-> 最后核对：2026-08-27，基于 `superpicky_cli.py`（CLI v4.2.0）。
+> 默认优先多鸟识别与逐框复核，详见 [复核工具](../../scripts_dev/README.md) 和 [批处理技能](../../.agents/skills/batch-identify/SKILL.md)。
+> 已处理库重跑前先备份。仅增量使用 `--only-new`，照片与视频分别计算待处理键。
 
 ## 一条命令
 
 ```bash
-cd G:/code/SuperPicky
-.venv/Scripts/python.exe -X utf8 superpicky_cli.py process -i "//NAS-server/PHOTO/观鸟/2026 观鸟/XXXX"
+python -X utf8 superpicky_cli.py process -i "<目录>" --birdid-country CN -c 40 --birdid-threshold 40
 ```
 
 > **`-i` 必须显式加**（`--auto-identify`）：CLI 的识鸟总开关**只认这个参数，不回落配置文件**
@@ -154,6 +154,6 @@ D="<目录>"
 - **忘加 `-i` = 静默跳过识鸟**：不报错、评分照跑，鸟种沿用库里旧数据（photos 主鸟种 / bird_detections 旧分类行原样保留，不会丢，但也不更新）。判断方法：日志里搜 `Multi-bird` / `Low confidence`，有才是真跑了识鸟。
 - **`restar` 在 V2 配额模式下已代码级禁用**（2026-08-31 实测：0★ 下限读配置 `min_sharpness`/`min_nima` 而非 `-s/-n` 参数，配置收紧后重跑把全部有鸟照片砸成 0★；并曾无视 flat 布局把变更照片移进 `0星_放弃/` 子目录）。V2 批次重定星一律用 `rerate-v2` 子命令。
 - **V2 定星不消费锐度/美学阈值**：`-s/-n` 只影响跑批日志的中间 V1 文案；最终星级 = 置信门槛（`-c`）+ 批内按鸟种分组配额 + pHash 相似簇封顶。想改星级密度，动的是 `-c` 和配置里的 `custom_quota3/2`。
-- **NAS 目录偶发 WinError 5**：断点文件 `resume_state.json` 在 SMB 上每张重命名一次，NAS 索引/杀毒短暂锁文件会导致个别照片被跳过（8/24 跑丢过 42 张，概率 ≈1.5%）。跑完看日志末尾「N 张照片处理异常被跳过」汇总；被跳过的保留上次结果。2026-08-27 起 `tools/resume_state.py` 写入端已加退避重试+静默降级（重试耗尽只告警一次，不再把当张照片连坐成失败），「跑完核对 report.db 行数 vs 文件数」的习惯仍保留。
-- **重跑前备份 report.db**：重跑会按新结果覆盖库内计算字段。惯例是在 `.superpicky/` 里留 `report.db.bak_<原因>_<时间戳>`。
+- **NAS 目录偶发 WinError 5**：断点文件 `resume_state.json` 在 SMB 上每张重命名一次，NAS 索引/杀毒短暂锁文件会导致个别照片被跳过（8/24 跑丢过 42 张，概率 ≈1.5%）。跑完看日志末尾「N 张照片处理异常被跳过」汇总；被跳过的保留上次结果。2026-08-27 起 `tools/resume_state.py` 写入端已加退避重试+静默降级（重试耗尽只告警一次，不再把当张照片连坐成失败），按输入照片键、视频封面键和历史库键逐项对账，单列跳过、失败和历史残留。
+- **重跑前备份 report.db**：重跑会按新结果覆盖库内计算字段。使用 `tools.sqlite_utils.backup_database` 创建唯一命名的快照，在停写后另存 `.superpicky/meta/`。
 - 跑之前确认没有别的进程在写同一目录（浏览器开着编辑时不要重跑）。

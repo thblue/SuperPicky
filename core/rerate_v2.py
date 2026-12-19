@@ -30,7 +30,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import time
 from typing import Dict, List, Optional, Tuple
@@ -43,6 +42,7 @@ from core.rating_quota import (
     get_quota2_for_skill,
     get_quota3_for_skill,
 )
+from tools.sqlite_utils import backup_database
 from tools.i18n import get_i18n
 
 # 与 photo_processor.PhotoProcessor 类常量一致（ISO 归一化）
@@ -582,7 +582,7 @@ def rerate_directory(directory: str, min_conf: float = 0.4,
     # ---- 写库：先备份，再更新 rating/caption/sidecar ----
     ts = time.strftime("%Y%m%d_%H%M%S")
     bak = db_path + f".bak_rerate-v2_conf{min_conf}_{ts}"
-    shutil.copy(db_path, bak)
+    backup_database(db_path, bak)
     log(f"📦 已备份: {os.path.basename(bak)}")
 
     i18n = get_i18n("zh_CN")  # 现存 caption 为 zh_CN 文案，head 模板保持同语言

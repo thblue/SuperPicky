@@ -308,17 +308,23 @@ def _build_detection_sections(detection_rows: List[dict],
     return sections
 
 
-def _load_existing_payload(path: str) -> Optional[dict]:
+def _load_existing_payload(path: str, *, strict: bool = False) -> Optional[dict]:
     """
-    读取现有 sidecar JSON 全文（人工编辑合并的基准）；损坏返回 None。
+    读取现有 sidecar JSON 全文（人工编辑合并的基准）；严格模式下损坏则抛出异常。
 
     Load the existing sidecar JSON for edit-preserving re-export.
     """
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise ValueError(f"无效的 sidecar / Invalid sidecar: {path}")
+        return data
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
+        if strict:
+            raise
         return None
 
 
@@ -339,7 +345,7 @@ def _needs_rewrite(path: str, stamp: str) -> bool:
     try:
         with open(path, "r", encoding="utf-8") as f:
             existing = json.load(f)
-        if existing.get("_export_stamp") != stamp:
+        if not isinstance(existing, dict) or existing.get("_export_stamp") != stamp:
             return True
         photo_section = existing.get("photo")
         if not isinstance(photo_section, dict) or "library_path" not in photo_section:
@@ -367,7 +373,8 @@ def _atomic_write_json(path: str, payload: dict) -> None:
 
 def export_directory_sidecars(report_db, directory: str,
                               log=print,
-                              only_filenames: Optional[List[str]] = None) -> int:
+                              only_filenames: Optional[List[str]] = None,
+                              *, strict: bool = False) -> int:
     """
     把一个照片目录的 report.db 全量导出为 per-photo sidecar JSON。
 
@@ -375,6 +382,7 @@ def export_directory_sidecars(report_db, directory: str,
     report_db: 已打开的 ReportDB 实例（photos + bird_detections）
     directory (str): 照片目录（sidecar 写入其 .superpicky/meta/ 下）
     log: 日志函数（默认 print）
+    strict: 写入或清理失败时抛出异常。 / Raise on write or removal failure.
     only_filenames (Optional[List[str]]): 只导出这些照片（V5.4 编辑器
         保存路径——单照片秒级落盘，全目录重算在后台做）
 
@@ -437,7 +445,8 @@ def export_directory_sidecars(report_db, directory: str,
                 if os.path.exists(stale_path):
                     os.remove(stale_path)
             except OSError:
-                pass
+                if strict:
+                    raise
             continue
         det_rows = detections_by_filename.get(prefix, [])
         stamp = _export_stamp(photo_row, det_rows)
@@ -451,7 +460,7 @@ def export_directory_sidecars(report_db, directory: str,
 
         photo_row = dict(photo_row)
         photo_row["_directory"] = directory
-        existing = _load_existing_payload(path)
+        existing = _load_existing_payload(path, strict=strict)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "_export_stamp": stamp,
@@ -469,12 +478,14 @@ def export_directory_sidecars(report_db, directory: str,
             written += 1
             new_stamps[prefix] = stamp
         except OSError as e:
+            if strict:
+                raise
             log(f"  ⚠️ Sidecar write failed [{prefix}]: {e}")
     # 写入成功的戳回填缓存（下次同内容直接跳过，不打开文件）
     if new_stamps:
         try:
             report_db.upsert_export_stamps(new_stamps)
-        except Exception as e:  # noqa: BLE001（缓存失败只影响下次性能）
+        except Exception as e:  # noqa: BLE001  # （缓存失败只影响下次性能）
             log(f"  ⚠️ Export-stamp cache write failed: {e}")
     return written
 
@@ -510,6 +521,7 @@ def mark_species_deleted_in_sidecar(
     species_cn: Optional[str] = None,
     species_en: Optional[str] = None,
     scientific_name: Optional[str] = None,
+    *, strict: bool = False,
 ) -> int:
     """
     在一张照片的 sidecar JSON 里软删除某鸟种的全部检测框（V5.4 批量
@@ -533,7 +545,7 @@ def mark_species_deleted_in_sidecar(
     import datetime
 
     path = _sidecar_path(directory, filename)
-    data = _load_existing_payload(path)
+    data = _load_existing_payload(path, strict=strict)
     if not data:
         return 0
     dets = data.get("detections")
@@ -589,6 +601,8 @@ def mark_species_deleted_in_sidecar(
         try:
             _atomic_write_json(path, data)
         except OSError:
+            if strict:
+                raise
             return 0
     return removed
 
@@ -603,6 +617,7 @@ def rename_species_in_sidecar(
     old_en: Optional[str] = None,
     old_sci: Optional[str] = None,
     class_id: Optional[int] = None,
+    *, bird_index: Optional[int] = None, strict: bool = False,
 ) -> int:
     """
     在一张照片的 sidecar JSON 里把某鸟种的检测框批量改为另一个鸟种。
@@ -636,7 +651,7 @@ def rename_species_in_sidecar(
     import datetime
 
     path = _sidecar_path(directory, filename)
-    data = _load_existing_payload(path)
+    data = _load_existing_payload(path, strict=strict)
     if not data:
         return 0
     dets = data.get("detections")
@@ -652,13 +667,12 @@ def rename_species_in_sidecar(
         return any(a and b and str(a).strip() == str(b).strip()
                    for a, b in pairs)
 
-    old_names = [v for v in (old_cn, old_en, old_sci)
-                 if isinstance(v, str) and v.strip()]
-
     renamed = 0
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     for det in dets:
         if not isinstance(det, dict) or det.get("deleted"):
+            continue
+        if bird_index is not None and det.get("index") != bird_index:
             continue
         if _match(det.get("species")):
             # 名字维度整体替换（旧名一个不留），confidence/rarity 等
@@ -694,7 +708,9 @@ def rename_species_in_sidecar(
                    if isinstance(v, str) and v.strip()}
         new_main, changed = [], False
         for m in main:
-            if isinstance(m, dict) and _main_entry_matches(m, old_set):
+            if bird_index is not None and isinstance(m, dict) and m.get("bird_index") not in (None, bird_index):
+                new_main.append(m)
+            elif isinstance(m, dict) and _main_entry_matches(m, old_set):
                 fresh = {k: v for k, v in m.items()
                          if k not in ("cn", "en", "scientific")}
                 fresh.update({"cn": new_cn, "en": new_en,
@@ -713,5 +729,7 @@ def rename_species_in_sidecar(
         try:
             _atomic_write_json(path, data)
         except OSError:
+            if strict:
+                raise
             return 0
     return renamed
